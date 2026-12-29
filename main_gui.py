@@ -1100,7 +1100,12 @@ class MainWindow(QMainWindow):
         elif self.state["items"].get(k, {}).get("status") == "SKIPPED":
             self.state["items"][k]["status"] = "PENDING"
         cmb.setStyleSheet(f"QComboBox {{ border: 1px solid {PRESET_COLOR.get(new_preset, '#475569')}; }}")
-        save_state(self.state)
+        if self.engine.is_running:
+            updated = self.engine.apply_override(idx, orig_p, new_preset)
+            if updated is not None:
+                self.state["items"][k] = updated
+        else:
+            save_state(self.state)
         self._update_row_cells(idx)
         self._refresh_kpis()
         self._append_log(f"پروفایل #{idx:03d} به {new_preset} تغییر کرد.")
@@ -1312,12 +1317,18 @@ class MainWindow(QMainWindow):
                 _open_path(target.parent)
         elif chosen == act_retry and item_status(v, self.state) not in ("ENCODING", "VERIFYING", "REPLACING"):
             k = str(idx)
+            note = "بازنشانی دستی برای تلاش مجدد"
             self.state["items"].setdefault(k, {})["status"] = "PENDING"
-            self.state["items"][k]["note"] = "بازنشانی دستی برای تلاش مجدد"
+            self.state["items"][k]["note"] = note
             if self.state["preset_overrides"].get(k) == "SKIP":
                 self.state["preset_overrides"].pop(k, None)
                 self.table.cellWidget(row, 4).setCurrentText(v["preset"])
-            save_state(self.state)
+            if self.engine.is_running:
+                updated = self.engine.reset_pending(idx, v["preset"], note)
+                if updated is not None:
+                    self.state["items"][k] = updated
+            else:
+                save_state(self.state)
             self._update_row_cells(idx)
             self._refresh_kpis()
         elif chosen == act_skip and item_status(v, self.state) not in ("DONE", "ENCODING", "VERIFYING", "REPLACING"):

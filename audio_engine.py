@@ -33,6 +33,9 @@ from engine import (
     _acquire_lock,
     _is_other_run_locked,
     _release_lock,
+    _safe_move,
+    _safe_replace,
+    _safe_unlink,
     get_drive_free_gb,
     set_prevent_sleep,
     sha256_file,
@@ -88,7 +91,7 @@ def save_audio_state(state: dict, path: Optional[Path] = None) -> None:
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_name(f"{p.stem}.{threading.get_ident()}.tmp")
     tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, p)
+    _safe_replace(tmp, p)
 
 
 def export_audio_csv(state: dict, path: Optional[Path] = None) -> Path:
@@ -105,7 +108,7 @@ def export_audio_csv(state: dict, path: Optional[Path] = None) -> Path:
         w = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore")
         w.writeheader()
         w.writerows(items)
-    os.replace(tmp, p)
+    _safe_replace(tmp, p)
     return p
 
 
@@ -422,7 +425,7 @@ class AudioCompressionEngine:
         staging = config.STAGING_DIR
         staging.mkdir(parents=True, exist_ok=True)
         staged_tmp = staging / f"audio_{key}.tmp.mp3"
-        staged_tmp.unlink(missing_ok=True)
+        _safe_unlink(staged_tmp)
 
         free_s = get_drive_free_gb(str(staging))
         if free_s is not None and free_s < (orig_mb + 150.0) / 1024.0:
@@ -434,14 +437,14 @@ class AudioCompressionEngine:
         cmd = build_audio_command(src, staged_tmp)
         rc, err = self._run_encode_proc(cmd, opts.low_priority)
         if rc != 0 or not staged_tmp.exists() or staged_tmp.stat().st_size == 0:
-            staged_tmp.unlink(missing_ok=True)
+            _safe_unlink(staged_tmp)
             self._update(state, key, status="FAILED", note=f"خطای ffmpeg ({rc}): {err.strip()[:160]}")
             return "FAILED", 0.0
 
         new_bytes = staged_tmp.stat().st_size
         new_mb = new_bytes / 1048576.0
         if new_bytes >= orig_bytes:
-            staged_tmp.unlink(missing_ok=True)
+            _safe_unlink(staged_tmp)
             self._update(state, key, status="HOLD", actual_mb=round(new_mb, 2), note="حجم جدید کوچک‌تر نشد")
             return "HOLD", 0.0
 
@@ -454,34 +457,34 @@ class AudioCompressionEngine:
             or info_new["channels"] != AUDIO_TARGET_CH
             or info_new["sample_rate"] != AUDIO_TARGET_SR
         ):
-            staged_tmp.unlink(missing_ok=True)
+            _safe_unlink(staged_tmp)
             self._update(state, key, status="HOLD", note=f"عدم تطابق فرمت خروجی: {info_new}")
             return "HOLD", 0.0
 
         rc_new, dur_new, errs_new = _decode_check_and_duration(staged_tmp, opts.low_priority)
         hard_errs = [e for e in errs_new if any(k in e.lower() for k in HARD_ERR_KEYWORDS)]
         if rc_new != 0 or dur_new <= 0 or hard_errs:
-            staged_tmp.unlink(missing_ok=True)
+            _safe_unlink(staged_tmp)
             self._update(state, key, status="HOLD", note=f"خطا در دیکود کامل: {hard_errs[:2]}")
             return "HOLD", 0.0
 
         rc_orig, dur_orig, _ = _decode_check_and_duration(src, opts.low_priority)
         if dur_orig > 0 and abs(dur_new - dur_orig) > AUDIO_DUR_TOLERANCE_S:
-            staged_tmp.unlink(missing_ok=True)
+            _safe_unlink(staged_tmp)
             self._update(
                 state, key, status="HOLD",
                 note=f"عدم تطابق مدت‌زمان (orig={dur_orig:.2f}s, new={dur_new:.2f}s)",
             )
             return "HOLD", 0.0
 
-        # SHA-256 verified atomic replacement onto original folder
+        # SHA-256 verified atomic replacement onto original folder (with Windows lock retry)
         self._update(state, key, status="REPLACING", note="تطبیق SHA-256 و جایگزینی امن...")
         final_path = src.with_suffix(".mp3")
         tmp_on_target = final_path.with_name(final_path.stem + ".compressed.tmp.mp3")
 
         free_t = get_drive_free_gb(str(src.parent))
         if free_t is not None and free_t < (new_mb + 100.0) / 1024.0:
-            staged_tmp.unlink(missing_ok=True)
+            _safe_unlink(staged_tmp)
             self._update(state, key, status="HOLD", note=f"فضای درایو مقصد کم است ({free_t:.2f} GB)")
             return "HOLD", 0.0
 
@@ -490,7 +493,7 @@ class AudioCompressionEngine:
             shutil.copyfile(staged_tmp, tmp_on_target)
             h_dst = sha256_file(tmp_on_target)
             if h_src != h_dst:
-                tmp_on_target.unlink(missing_ok=True)
+                _safe_unlink(tmp_on_target)
                 raise RuntimeError("عدم تطابق SHA-256")
 
             if opts.keep_backup:
@@ -499,24 +502,25 @@ class AudioCompressionEngine:
                 bpath = bdir / src.name
                 if bpath.exists():
                     bpath = bdir / f"{src.stem}_{int(time.time())}{src.suffix}"
-                shutil.move(str(src), str(bpath))
-                os.replace(tmp_on_target, final_path)
+                _safe_move(src, bpath)
+                _safe_replace(tmp_on_target, final_path)
             else:
                 if final_path == src:
-                    os.replace(tmp_on_target, final_path)
+                    _safe_replace(tmp_on_target, final_path)
                 else:
                     if final_path.exists():
-                        tmp_on_target.unlink(missing_ok=True)
+                        _safe_unlink(tmp_on_target)
                         raise RuntimeError(f"فایل مقصد از قبل وجود دارد: {final_path}")
-                    os.replace(tmp_on_target, final_path)
+                    _safe_replace(tmp_on_target, final_path)
                     if not final_path.exists() or final_path.stat().st_size != new_bytes:
                         raise RuntimeError("خطا در بررسی نهایی پس از تغییر نام")
-                    src.unlink()
+                    if not _safe_unlink(src):
+                        self.on_log(f"  ⚠ فایل قدیمی موقتاً قفل بود و حذف نشد: {src.name}")
 
-            staged_tmp.unlink(missing_ok=True)
+            _safe_unlink(staged_tmp)
         except Exception as e:
-            tmp_on_target.unlink(missing_ok=True)
-            staged_tmp.unlink(missing_ok=True)
+            _safe_unlink(tmp_on_target)
+            _safe_unlink(staged_tmp)
             self._update(state, key, status="FAILED", note=f"خطای جایگزینی: {e}")
             return "FAILED", 0.0
 
@@ -548,7 +552,10 @@ class AudioCompressionEngine:
             entry.update(fields)
             entry["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
             state["items"][key] = entry
-            save_audio_state(state)
+            try:
+                save_audio_state(state)
+            except OSError as e:
+                self.on_log(f"  ⚠ خطای ذخیره audio_state.json: {e}")
             try:
                 export_audio_csv(state)
             except Exception:

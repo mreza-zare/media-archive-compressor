@@ -500,6 +500,112 @@ class TestEngineAndMcp(unittest.TestCase):
         self.assertTrue(backup_file.exists())
         self.assertTrue(keep_in_staging.exists())
 
+    def test_unattended_reliability_fixes(self):
+        import subprocess
+        import time
+        from unittest import mock
+
+        # 1. Retry helper survives transient PermissionError (WinError 5/32 simulation)
+        attempts = {"n": 0}
+
+        def flaky():
+            attempts["n"] += 1
+            if attempts["n"] < 3:
+                raise PermissionError(13, "transient lock")
+            return "ok"
+
+        self.assertEqual(self.engine._retry_fs(flaky, retries=5, base_delay=0.005), "ok")
+        self.assertEqual(attempts["n"], 3)
+
+        # 2. probe_media returns None cleanly on TimeoutExpired
+        with mock.patch("subprocess.run", side_effect=subprocess.TimeoutExpired(["ffprobe"], 60)):
+            self.assertIsNone(self.engine.probe_media(self.tmp / "slow.mp4"))
+
+        # 3. _run_loop survives an unexpected per-item exception and processes remaining items
+        v1 = dict(self.videos[0], path=str(self.tmp / "bad.mp4"))
+        v2 = dict(self.videos[1], path=str(self.tmp / "missing_ok.mp4"))
+        Path(v1["path"]).write_bytes(b"abc")
+        logs = []
+        done_summaries = []
+        eng = self.engine.CompressionEngine(
+            on_log=logs.append,
+            on_item_update=lambda idx, st, e: None,
+            on_progress=lambda *a: None,
+            on_queue_state=lambda s: None,
+            on_finished=done_summaries.append,
+        )
+        caller_state = self.engine.default_state()
+        real_probe = self.engine.probe_media
+
+        def boom_on_first(path, timeout=60):
+            if Path(path).name == "bad.mp4":
+                raise RuntimeError("simulated disk hiccup")
+            return real_probe(path, timeout=timeout)
+
+        with mock.patch.object(self.engine, "probe_media", side_effect=boom_on_first):
+            ok = eng.start([v1, v2], caller_state, [v1, v2], self.engine.RunOptions(prevent_sleep=False))
+            self.assertTrue(ok)
+            t0 = time.time()
+            while eng.is_running and time.time() - t0 < 15:
+                time.sleep(0.05)
+
+        self.assertEqual(len(done_summaries), 1)
+        self.assertEqual(done_summaries[0]["failed"], 2)
+        # Caller dict was never mutated by the worker thread (deep-copied on start)
+        self.assertEqual(caller_state["items"], {})
+        persisted = self.engine.load_state(recover=False)
+        self.assertEqual(persisted["items"]["1"]["status"], "FAILED")
+        self.assertEqual(persisted["items"]["2"]["status"], "FAILED")
+
+        # 4. Gate 5 COPY_VIDEO compares pre-existing warnings against source
+        src_c = self.tmp / "copy_warn.mp4"
+        src_c.write_bytes(b"0" * 5000)
+        vc = dict(self.videos[0], idx=10, path=str(src_c), preset="COPY_VIDEO")
+
+        def run_gate5(src_err_text, new_err_text):
+            eng2 = self.engine.CompressionEngine(
+                on_log=lambda m: None,
+                on_item_update=lambda *a: None,
+                on_progress=lambda *a: None,
+                on_queue_state=lambda s: None,
+                on_finished=lambda s: results.append(s),
+            )
+            results = []
+            fake_info = {
+                "duration": 10.0, "size": 5000, "has_video": True, "v_codec": "h264",
+                "width": 1280, "height": 720, "has_audio": True, "a_codec": "aac", "a_ch": 2,
+            }
+
+            def fake_run(cmd, idx, stage_fa, total_dur_s, opts, parse_progress):
+                if stage_fa == "انکود":
+                    Path(cmd[-1]).write_bytes(b"1" * 3000)
+                    return 0, ""
+                if stage_fa == "بررسی سلامت (دیکود کامل)":
+                    return 0, new_err_text
+                if stage_fa == "مقایسه هشدار با فایل منبع":
+                    return 0, src_err_text
+                return 0, ""
+
+            with (
+                mock.patch.object(self.engine, "probe_media", return_value=fake_info),
+                mock.patch.object(eng2, "_run_subprocess_monitored", side_effect=fake_run),
+            ):
+                eng2.start([vc], self.engine.default_state(), [vc], self.engine.RunOptions(prevent_sleep=False))
+                t0 = time.time()
+                while eng2.is_running and time.time() - t0 < 15:
+                    time.sleep(0.05)
+            return results[0]
+
+        # Same warning already in source -> passes (DONE)
+        r_same = run_gate5("mmco: unref short failure\n", "mmco: unref short failure\n")
+        self.assertEqual(r_same["done"], 1)
+        self.assertEqual(r_same["hold"], 0)
+        # Restore source (since DONE replaced it) and test brand-new decode error -> HOLD
+        src_c.write_bytes(b"0" * 5000)
+        r_new = run_gate5("mmco: unref short failure\n", "brand new corrupt frame\n")
+        self.assertEqual(r_new["done"], 0)
+        self.assertEqual(r_new["hold"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

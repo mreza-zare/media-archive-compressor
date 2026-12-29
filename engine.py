@@ -1,5 +1,6 @@
 """Safe video archive compression engine with 6-gate verification & OS-level pause/resume."""
 
+import copy
 import csv
 import ctypes
 import hashlib
@@ -91,16 +92,60 @@ def sha256_file(path: Path, should_cancel: Optional[Callable[[], bool]] = None) 
     return h.hexdigest()
 
 
-def probe_media(path: Path) -> Optional[dict]:
+def _retry_fs(op: Callable[[], object], retries: int = 8, base_delay: float = 0.25):
+    """Retry transient Windows file locks (Defender / Search Indexer / Explorer)."""
+    last_err = None
+    for attempt in range(retries):
+        try:
+            return op()
+        except PermissionError as e:
+            last_err = e
+            if attempt + 1 >= retries:
+                raise
+            time.sleep(base_delay * (1.5 ** attempt))
+        except OSError as e:
+            winerr = getattr(e, "winerror", None)
+            if winerr in (5, 32, 33) and attempt + 1 < retries:
+                last_err = e
+                time.sleep(base_delay * (1.5 ** attempt))
+            else:
+                raise
+    if last_err is not None:
+        raise last_err
+
+
+def _safe_replace(src: Path, dst: Path, retries: int = 8) -> None:
+    _retry_fs(lambda: os.replace(src, dst), retries=retries)
+
+
+def _safe_move(src: Path, dst: Path, retries: int = 8) -> None:
+    _retry_fs(lambda: shutil.move(str(src), str(dst)), retries=retries)
+
+
+def _safe_unlink(path: Path, retries: int = 6) -> bool:
+    try:
+        def _do():
+            if path.exists():
+                path.unlink()
+        _retry_fs(_do, retries=retries, base_delay=0.2)
+        return True
+    except OSError:
+        return False
+
+
+def probe_media(path: Path, timeout: int = 60) -> Optional[dict]:
     cmd = [
         config.FFPROBE, "-v", "error", "-print_format", "json",
         "-show_format", "-show_streams", str(path),
     ]
     kwargs = {"creationflags": CREATE_NO_WINDOW} if sys.platform == "win32" else {}
-    res = subprocess.run(
-        cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
-        timeout=30, **kwargs
-    )
+    try:
+        res = subprocess.run(
+            cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=timeout, **kwargs
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return None
     if res.returncode != 0:
         return None
     try:
@@ -167,7 +212,7 @@ def save_state(state: dict, state_path: Optional[Path] = None) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f"{path.stem}.{threading.get_ident()}.tmp")
     tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, path)
+    _safe_replace(tmp, path)
 
 
 def export_csv(videos: List[dict], state: dict, csv_path: Optional[Path] = None) -> Path:
@@ -200,7 +245,7 @@ def export_csv(videos: List[dict], state: dict, csv_path: Optional[Path] = None)
                 "final_path": it.get("final_path", ""),
                 "note": it.get("note", ""),
             })
-    os.replace(tmp, path)
+    _safe_replace(tmp, path)
     return path
 
 
@@ -498,6 +543,8 @@ class CompressionEngine:
         self.on_finished = on_finished
 
         self._lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        self._state: Optional[dict] = None
         self._thread: Optional[threading.Thread] = None
         self._proc: Optional[subprocess.Popen] = None
         self._ps_proc: Optional[psutil.Process] = None
@@ -522,16 +569,59 @@ class CompressionEngine:
         if not _acquire_lock(LOCK_FILE):
             self.on_log("⚠ یک پردازش دیگر (GUI یا MCP) هم‌اکنون در حال اجراست.")
             return False
+        state_copy = copy.deepcopy(state)
+        with self._state_lock:
+            self._state = state_copy
         self._paused = False
         self._stop_after_current = False
         self._cancel_current = False
         self._pause_event.set()
         self._running = True
         self._thread = threading.Thread(
-            target=self._run_loop, args=(queue, state, all_videos, opts), daemon=True
+            target=self._run_loop, args=(queue, state_copy, all_videos, opts), daemon=True
         )
         self._thread.start()
         return True
+
+    def apply_override(self, idx: int, orig_preset: str, new_preset: str) -> Optional[dict]:
+        """Thread-safely update a preset override on the active worker state snapshot."""
+        with self._state_lock:
+            if not self._running or self._state is None:
+                return None
+            k = str(idx)
+            if new_preset == orig_preset:
+                self._state["preset_overrides"].pop(k, None)
+            else:
+                self._state["preset_overrides"][k] = new_preset
+            entry = self._state["items"].get(k, {})
+            if new_preset == "SKIP" and entry.get("status") != "DONE":
+                entry["status"] = "SKIPPED"
+                self._state["items"][k] = entry
+            elif entry.get("status") == "SKIPPED":
+                entry["status"] = "PENDING"
+                self._state["items"][k] = entry
+            try:
+                save_state(self._state, STATE_JSON)
+            except OSError as e:
+                self.on_log(f"⚠ خطای موقت ذخیره state.json هنگام تغییر پروفایل #{idx:03d}: {e}")
+            return dict(entry)
+
+    def reset_pending(self, idx: int, orig_preset: str, note: str) -> Optional[dict]:
+        """Thread-safely reset an unfinished video back to PENDING inside active worker state."""
+        with self._state_lock:
+            if not self._running or self._state is None:
+                return None
+            k = str(idx)
+            entry = self._state["items"].setdefault(k, {})
+            entry["status"] = "PENDING"
+            entry["note"] = note
+            if self._state["preset_overrides"].get(k) == "SKIP":
+                self._state["preset_overrides"].pop(k, None)
+            try:
+                save_state(self._state, STATE_JSON)
+            except OSError as e:
+                self.on_log(f"⚠ خطای موقت ذخیره state.json هنگام بازنشانی #{idx:03d}: {e}")
+            return dict(entry)
 
     def toggle_pause(self) -> bool:
         """Instantly suspends/resumes active ffmpeg subprocess via psutil."""
@@ -709,200 +799,247 @@ class CompressionEngine:
                 if self._stop_after_current or self._cancel_current:
                     break
                 idx = video["idx"]
-                preset = effective_preset(video, state)
-                src = Path(video["path"])
-                if preset == "SKIP":
-                    continue
-
-                self.on_log(f"[{pos}/{len(queue)}] شروع #{idx:03d} ({preset}) — {video['name']}")
-
-                if not src.exists():
-                    note = "فایل منبع پیدا نشد (احتمالاً درایو متصل نیست یا جابه‌جا شده)"
-                    self._record(state, all_videos, idx, "FAILED", note=note)
-                    summary["failed"] += 1
-                    self.on_log(f"  ✖ خطا: {note}")
-                    continue
-
-                orig_bytes = src.stat().st_size
-                orig_mb = orig_bytes / 1048576.0
-                src_info = probe_media(src)
-                if not src_info or not src_info["has_video"]:
-                    note = "خواندن مشخصات فایل منبع با ffprobe ناموفق بود"
-                    self._record(state, all_videos, idx, "FAILED", note=note)
-                    summary["failed"] += 1
-                    self.on_log(f"  ✖ خطا: {note}")
-                    continue
-
-                need_staging_gb = (orig_mb * 1.15 + 500.0) / 1024.0
-                free_s = get_drive_free_gb(str(STAGING_DIR))
-                if free_s is not None and free_s < need_staging_gb:
-                    note = f"فضای خالی درایو موقت کم است ({free_s:.1f} GB < {need_staging_gb:.1f} GB)"
-                    self._record(state, all_videos, idx, "HOLD", note=note)
-                    summary["hold"] += 1
-                    self.on_log(f"  ⚠ توقف روی #{idx:03d}: {note}")
-                    break
-
                 staged_tmp = STAGING_DIR / f"v{idx:03d}.tmp.mp4"
-                staged_tmp.unlink(missing_ok=True)
-                t_file_start = time.time()
-
-                # GATE 1 & 2: Encode
-                self._record(state, all_videos, idx, "ENCODING", note="در حال انکود...")
-                cmd = build_ffmpeg_command(video, preset, staged_tmp)
-                rc, err = self._run_subprocess_monitored(
-                    cmd, idx, "انکود", src_info["duration"], opts, parse_progress=True
-                )
-                if self._cancel_current:
-                    staged_tmp.unlink(missing_ok=True)
-                    self._record(state, all_videos, idx, "PENDING", note="لغو شد توسط کاربر")
-                    summary["cancelled"] = True
-                    break
-                if rc != 0 or not staged_tmp.exists() or staged_tmp.stat().st_size == 0:
-                    staged_tmp.unlink(missing_ok=True)
-                    note = f"خطای ffmpeg (کد {rc}): {err.strip()[:160]}"
-                    self._record(state, all_videos, idx, "FAILED", note=note)
-                    summary["failed"] += 1
-                    self.on_log(f"  ✖ #{idx:03d} ناموفق: {note}")
-                    continue
-
-                # GATE 3: Size sanity check
-                new_bytes = staged_tmp.stat().st_size
-                new_mb = new_bytes / 1048576.0
-                if new_bytes >= orig_bytes:
-                    staged_tmp.unlink(missing_ok=True)
-                    note = f"حجم جدید کوچک‌تر نشد ({new_mb:.1f} MB ≥ {orig_mb:.1f} MB) — فایل اصلی حفظ شد"
-                    self._record(state, all_videos, idx, "HOLD", actual_mb=round(new_mb, 2), note=note)
-                    summary["hold"] += 1
-                    self.on_log(f"  ⚠ #{idx:03d} HOLD: {note}")
-                    continue
-
-                # GATE 4: Stream & duration check
-                self._record(state, all_videos, idx, "VERIFYING", note="در حال بررسی مشخصات و دیکود کامل...")
-                new_info = probe_media(staged_tmp)
-                if (
-                    not new_info
-                    or not new_info["has_video"]
-                    or new_info["width"] != src_info["width"]
-                    or new_info["height"] != src_info["height"]
-                    or (src_info["has_audio"] and not new_info["has_audio"])
-                ):
-                    staged_tmp.unlink(missing_ok=True)
-                    note = f"عدم تطابق استریم/رزولوشن (قبل {src_info['width']}x{src_info['height']}، بعد {new_info})"
-                    self._record(state, all_videos, idx, "HOLD", note=note)
-                    summary["hold"] += 1
-                    self.on_log(f"  ⚠ #{idx:03d} HOLD: {note}")
-                    continue
-
-                dur_diff = abs(new_info["duration"] - src_info["duration"])
-                if src_info["duration"] > 0 and dur_diff > 2.5:
-                    staged_tmp.unlink(missing_ok=True)
-                    note = f"اختلاف مدت‌زمان بیش از حد مجاز ({dur_diff:.2f}s)"
-                    self._record(state, all_videos, idx, "HOLD", note=note)
-                    summary["hold"] += 1
-                    self.on_log(f"  ⚠ #{idx:03d} HOLD: {note}")
-                    continue
-
-                # GATE 5: Full decode integrity check
-                self.on_log(f"  🔍 #{idx:03d} در حال دیکود کامل جهت اطمینان از سلامت...")
-                dec_cmd = [config.FFMPEG, "-hide_banner", "-v", "error", "-i", str(staged_tmp), "-f", "null", "-"]
-                rc_dec, err_dec = self._run_subprocess_monitored(
-                    dec_cmd, idx, "بررسی سلامت (دیکود کامل)", src_info["duration"], opts, parse_progress=False
-                )
-                if self._cancel_current:
-                    staged_tmp.unlink(missing_ok=True)
-                    self._record(state, all_videos, idx, "PENDING", note="لغو شد در مرحله بررسی")
-                    summary["cancelled"] = True
-                    break
-                if rc_dec != 0 or err_dec.strip():
-                    staged_tmp.unlink(missing_ok=True)
-                    note = f"خطا در دیکود کامل: {err_dec.strip()[:160]}"
-                    self._record(state, all_videos, idx, "HOLD", note=note)
-                    summary["hold"] += 1
-                    self.on_log(f"  ⚠ #{idx:03d} HOLD: {note}")
-                    continue
-
-                # GATE 6: SHA-256 verified atomic replace on target drive
-                self._record(state, all_videos, idx, "REPLACING", note="تطبیق SHA-256 و جایگزینی امن...")
-                self.on_progress(idx, "کپی امن و تطبیق SHA-256", 99.0, 0.0, time.time() - t_file_start, 0.0, new_mb)
-                final_path = src.with_suffix(".mp4")
-                tmp_on_target = final_path.with_name(final_path.stem + ".compressed.tmp.mp4")
-
-                free_t = get_drive_free_gb(str(src.parent))
-                need_t_gb = (new_mb + 200.0) / 1024.0
-                if free_t is not None and free_t < need_t_gb:
-                    staged_tmp.unlink(missing_ok=True)
-                    note = f"فضای خالی درایو مقصد کم است ({free_t:.2f} GB < {need_t_gb:.2f} GB)"
-                    self._record(state, all_videos, idx, "HOLD", note=note)
-                    summary["hold"] += 1
-                    self.on_log(f"  ⚠ #{idx:03d} HOLD: {note}")
-                    continue
-
                 try:
-                    h_src = sha256_file(staged_tmp, lambda: self._cancel_current)
-                    shutil.copyfile(staged_tmp, tmp_on_target)
-                    h_dst = sha256_file(tmp_on_target, lambda: self._cancel_current)
-                    if h_src != h_dst:
-                        tmp_on_target.unlink(missing_ok=True)
-                        raise RuntimeError("عدم تطابق SHA-256 پس از کپی")
+                    with self._state_lock:
+                        preset = effective_preset(video, state)
+                    src = Path(video["path"])
+                    if preset == "SKIP":
+                        continue
 
-                    if opts.keep_backup:
-                        bdir = src.parent / "_backup_originals"
-                        bdir.mkdir(parents=True, exist_ok=True)
-                        bpath = bdir / src.name
-                        if bpath.exists():
-                            bpath = bdir / f"{src.stem}_{int(time.time())}{src.suffix}"
-                        shutil.move(str(src), str(bpath))
-                        os.replace(tmp_on_target, final_path)
-                    else:
-                        if final_path == src:
-                            os.replace(tmp_on_target, final_path)
+                    self.on_log(f"[{pos}/{len(queue)}] شروع #{idx:03d} ({preset}) — {video['name']}")
+
+                    if not src.exists():
+                        note = "فایل منبع پیدا نشد (احتمالاً درایو متصل نیست یا جابه‌جا شده)"
+                        self._record(state, all_videos, idx, "FAILED", note=note)
+                        summary["failed"] += 1
+                        self.on_log(f"  ✖ خطا: {note}")
+                        continue
+
+                    orig_bytes = src.stat().st_size
+                    orig_mb = orig_bytes / 1048576.0
+                    src_info = probe_media(src)
+                    if not src_info or not src_info["has_video"]:
+                        note = "خواندن مشخصات فایل منبع با ffprobe ناموفق بود"
+                        self._record(state, all_videos, idx, "FAILED", note=note)
+                        summary["failed"] += 1
+                        self.on_log(f"  ✖ خطا: {note}")
+                        continue
+
+                    need_staging_gb = (orig_mb * 1.15 + 500.0) / 1024.0
+                    free_s = get_drive_free_gb(str(STAGING_DIR))
+                    if free_s is not None and free_s < need_staging_gb:
+                        note = f"فضای خالی درایو موقت کم است ({free_s:.1f} GB < {need_staging_gb:.1f} GB)"
+                        self._record(state, all_videos, idx, "HOLD", note=note)
+                        summary["hold"] += 1
+                        self.on_log(f"  ⚠ توقف روی #{idx:03d}: {note}")
+                        break
+
+                    _safe_unlink(staged_tmp)
+                    t_file_start = time.time()
+
+                    # GATE 1 & 2: Encode
+                    self._record(state, all_videos, idx, "ENCODING", note="در حال انکود...")
+                    cmd = build_ffmpeg_command(video, preset, staged_tmp)
+                    rc, err = self._run_subprocess_monitored(
+                        cmd, idx, "انکود", src_info["duration"], opts, parse_progress=True
+                    )
+                    if self._cancel_current:
+                        _safe_unlink(staged_tmp)
+                        self._record(state, all_videos, idx, "PENDING", note="لغو شد توسط کاربر")
+                        summary["cancelled"] = True
+                        break
+                    if rc != 0 or not staged_tmp.exists() or staged_tmp.stat().st_size == 0:
+                        _safe_unlink(staged_tmp)
+                        note = f"خطای ffmpeg (کد {rc}): {err.strip()[:160]}"
+                        self._record(state, all_videos, idx, "FAILED", note=note)
+                        summary["failed"] += 1
+                        self.on_log(f"  ✖ #{idx:03d} ناموفق: {note}")
+                        continue
+
+                    # GATE 3: Size sanity check
+                    new_bytes = staged_tmp.stat().st_size
+                    new_mb = new_bytes / 1048576.0
+                    if new_bytes >= orig_bytes:
+                        _safe_unlink(staged_tmp)
+                        note = f"حجم جدید کوچک‌تر نشد ({new_mb:.1f} MB ≥ {orig_mb:.1f} MB) — فایل اصلی حفظ شد"
+                        self._record(state, all_videos, idx, "HOLD", actual_mb=round(new_mb, 2), note=note)
+                        summary["hold"] += 1
+                        self.on_log(f"  ⚠ #{idx:03d} HOLD: {note}")
+                        continue
+
+                    # GATE 4: Stream & duration check
+                    self._record(state, all_videos, idx, "VERIFYING", note="در حال بررسی مشخصات و دیکود کامل...")
+                    new_info = probe_media(staged_tmp)
+                    if (
+                        not new_info
+                        or not new_info["has_video"]
+                        or new_info["width"] != src_info["width"]
+                        or new_info["height"] != src_info["height"]
+                        or (src_info["has_audio"] and not new_info["has_audio"])
+                    ):
+                        _safe_unlink(staged_tmp)
+                        note = f"عدم تطابق استریم/رزولوشن (قبل {src_info['width']}x{src_info['height']}، بعد {new_info})"
+                        self._record(state, all_videos, idx, "HOLD", note=note)
+                        summary["hold"] += 1
+                        self.on_log(f"  ⚠ #{idx:03d} HOLD: {note}")
+                        continue
+
+                    dur_diff = abs(new_info["duration"] - src_info["duration"])
+                    if src_info["duration"] > 0 and dur_diff > 2.5:
+                        _safe_unlink(staged_tmp)
+                        note = f"اختلاف مدت‌زمان بیش از حد مجاز ({dur_diff:.2f}s)"
+                        self._record(state, all_videos, idx, "HOLD", note=note)
+                        summary["hold"] += 1
+                        self.on_log(f"  ⚠ #{idx:03d} HOLD: {note}")
+                        continue
+
+                    # GATE 5: Full decode integrity check
+                    self.on_log(f"  🔍 #{idx:03d} در حال دیکود کامل جهت اطمینان از سلامت...")
+                    dec_cmd = [config.FFMPEG, "-hide_banner", "-v", "error", "-i", str(staged_tmp), "-f", "null", "-"]
+                    rc_dec, err_dec = self._run_subprocess_monitored(
+                        dec_cmd, idx, "بررسی سلامت (دیکود کامل)", src_info["duration"], opts, parse_progress=False
+                    )
+                    if self._cancel_current:
+                        _safe_unlink(staged_tmp)
+                        self._record(state, all_videos, idx, "PENDING", note="لغو شد در مرحله بررسی")
+                        summary["cancelled"] = True
+                        break
+                    preexisting_warn = False
+                    if rc_dec != 0:
+                        _safe_unlink(staged_tmp)
+                        note = f"خطا در دیکود کامل (کد {rc_dec}): {err_dec.strip()[:160]}"
+                        self._record(state, all_videos, idx, "HOLD", note=note)
+                        summary["hold"] += 1
+                        self.on_log(f"  ⚠ #{idx:03d} HOLD: {note}")
+                        continue
+                    if err_dec.strip():
+                        if preset == "COPY_VIDEO":
+                            # Compare against source so benign pre-existing stream warnings do not cause false HOLD
+                            src_dec_cmd = [config.FFMPEG, "-hide_banner", "-v", "error", "-i", str(src), "-f", "null", "-"]
+                            rc_src_dec, err_src_dec = self._run_subprocess_monitored(
+                                src_dec_cmd, idx, "مقایسه هشدار با فایل منبع", src_info["duration"], opts, parse_progress=False
+                            )
+                            if self._cancel_current:
+                                _safe_unlink(staged_tmp)
+                                self._record(state, all_videos, idx, "PENDING", note="لغو شد در مرحله بررسی")
+                                summary["cancelled"] = True
+                                break
+                            new_lines = {ln.strip() for ln in err_dec.splitlines() if ln.strip()}
+                            src_lines = {ln.strip() for ln in err_src_dec.splitlines() if ln.strip()}
+                            if rc_src_dec == 0 and new_lines and new_lines.issubset(src_lines):
+                                preexisting_warn = True
+                                self.on_log(f"  ℹ #{idx:03d} هشدار دیکود عیناً در فایل منبع هم وجود داشت — عبور امن")
+                            else:
+                                _safe_unlink(staged_tmp)
+                                note = f"خطای جدید در دیکود کامل: {err_dec.strip()[:160]}"
+                                self._record(state, all_videos, idx, "HOLD", note=note)
+                                summary["hold"] += 1
+                                self.on_log(f"  ⚠ #{idx:03d} HOLD: {note}")
+                                continue
                         else:
-                            if final_path.exists():
-                                tmp_on_target.unlink(missing_ok=True)
-                                raise RuntimeError(f"فایل مقصد از قبل وجود دارد: {final_path}")
-                            os.replace(tmp_on_target, final_path)
-                            if not final_path.exists() or final_path.stat().st_size != new_bytes:
-                                raise RuntimeError("خطا در بررسی نهایی پس از تغییر نام")
-                            src.unlink()
+                            _safe_unlink(staged_tmp)
+                            note = f"خطا در دیکود کامل: {err_dec.strip()[:160]}"
+                            self._record(state, all_videos, idx, "HOLD", note=note)
+                            summary["hold"] += 1
+                            self.on_log(f"  ⚠ #{idx:03d} HOLD: {note}")
+                            continue
 
-                    staged_tmp.unlink(missing_ok=True)
-                except InterruptedError:
-                    tmp_on_target.unlink(missing_ok=True)
-                    staged_tmp.unlink(missing_ok=True)
-                    self._record(state, all_videos, idx, "PENDING", note="لغو شد در مرحله کپی")
-                    summary["cancelled"] = True
-                    break
+                    # GATE 6: SHA-256 verified atomic replace on target drive (with Windows lock retry)
+                    self._record(state, all_videos, idx, "REPLACING", note="تطبیق SHA-256 و جایگزینی امن...")
+                    self.on_progress(idx, "کپی امن و تطبیق SHA-256", 99.0, 0.0, time.time() - t_file_start, 0.0, new_mb)
+                    final_path = src.with_suffix(".mp4")
+                    tmp_on_target = final_path.with_name(final_path.stem + ".compressed.tmp.mp4")
+
+                    free_t = get_drive_free_gb(str(src.parent))
+                    need_t_gb = (new_mb + 200.0) / 1024.0
+                    if free_t is not None and free_t < need_t_gb:
+                        _safe_unlink(staged_tmp)
+                        note = f"فضای خالی درایو مقصد کم است ({free_t:.2f} GB < {need_t_gb:.2f} GB)"
+                        self._record(state, all_videos, idx, "HOLD", note=note)
+                        summary["hold"] += 1
+                        self.on_log(f"  ⚠ #{idx:03d} HOLD: {note}")
+                        continue
+
+                    try:
+                        h_src = sha256_file(staged_tmp, lambda: self._cancel_current)
+                        shutil.copyfile(staged_tmp, tmp_on_target)
+                        h_dst = sha256_file(tmp_on_target, lambda: self._cancel_current)
+                        if h_src != h_dst:
+                            _safe_unlink(tmp_on_target)
+                            raise RuntimeError("عدم تطابق SHA-256 پس از کپی")
+
+                        if opts.keep_backup:
+                            bdir = src.parent / "_backup_originals"
+                            bdir.mkdir(parents=True, exist_ok=True)
+                            bpath = bdir / src.name
+                            if bpath.exists():
+                                bpath = bdir / f"{src.stem}_{int(time.time())}{src.suffix}"
+                            _safe_move(src, bpath)
+                            _safe_replace(tmp_on_target, final_path)
+                        else:
+                            if final_path == src:
+                                _safe_replace(tmp_on_target, final_path)
+                            else:
+                                if final_path.exists():
+                                    _safe_unlink(tmp_on_target)
+                                    raise RuntimeError(f"فایل مقصد از قبل وجود دارد: {final_path}")
+                                _safe_replace(tmp_on_target, final_path)
+                                if not final_path.exists() or final_path.stat().st_size != new_bytes:
+                                    raise RuntimeError("خطا در بررسی نهایی پس از تغییر نام")
+                                if not _safe_unlink(src):
+                                    self.on_log(f"  ⚠ فایل قدیمی موقتاً قفل بود و حذف نشد: {src.name}")
+
+                        _safe_unlink(staged_tmp)
+                    except InterruptedError:
+                        _safe_unlink(tmp_on_target)
+                        _safe_unlink(staged_tmp)
+                        self._record(state, all_videos, idx, "PENDING", note="لغو شد در مرحله کپی")
+                        summary["cancelled"] = True
+                        break
+                    except Exception as e:
+                        _safe_unlink(tmp_on_target)
+                        _safe_unlink(staged_tmp)
+                        note = f"خطای جایگزینی: {e}"
+                        self._record(state, all_videos, idx, "FAILED", note=note)
+                        summary["failed"] += 1
+                        self.on_log(f"  ✖ #{idx:03d} ناموفق: {note}")
+                        continue
+
+                    saved_mb = orig_mb - new_mb
+                    saved_pct = (saved_mb / orig_mb * 100.0) if orig_mb > 0 else 0.0
+                    elapsed_s = time.time() - t_file_start
+                    note = f"تأیید کامل (diff={new_info['duration']-src_info['duration']:+.2f}s، SHA-256 OK)"
+                    if preexisting_warn:
+                        note += " | هشدار قدیمی منبع"
+                    if opts.keep_backup:
+                        note += " | نسخه قبلی در _backup_originals"
+                    self._record(
+                        state, all_videos, idx, "DONE",
+                        actual_mb=round(new_mb, 2),
+                        saved_mb=round(saved_mb, 2),
+                        saved_pct=round(saved_pct, 1),
+                        elapsed_s=round(elapsed_s, 1),
+                        final_path=str(final_path),
+                        note=note,
+                    )
+                    summary["done"] += 1
+                    summary["freed_mb"] += saved_mb
+                    self.on_progress(idx, "تکمیل شد", 100.0, 0.0, elapsed_s, 0.0, new_mb)
+                    self.on_log(
+                        f"  ✅ #{idx:03d} کامل: {orig_mb:.1f} → {new_mb:.1f} MB "
+                        f"(-{saved_pct:.1f}% / صرفه‌جویی {saved_mb:.1f} MB در {elapsed_s/60:.1f} دقیقه)"
+                    )
                 except Exception as e:
-                    tmp_on_target.unlink(missing_ok=True)
-                    staged_tmp.unlink(missing_ok=True)
-                    note = f"خطای جایگزینی: {e}"
-                    self._record(state, all_videos, idx, "FAILED", note=note)
+                    _safe_unlink(staged_tmp)
+                    note = f"خطای غیرمنتظره: {e}"
+                    try:
+                        self._record(state, all_videos, idx, "FAILED", note=note)
+                    except Exception:
+                        pass
                     summary["failed"] += 1
-                    self.on_log(f"  ✖ #{idx:03d} ناموفق: {note}")
+                    self.on_log(f"  ✖ #{idx:03d} خطای غیرمنتظره (رد شد و صف ادامه می‌یابد): {e}")
                     continue
-
-                saved_mb = orig_mb - new_mb
-                saved_pct = (saved_mb / orig_mb * 100.0) if orig_mb > 0 else 0.0
-                elapsed_s = time.time() - t_file_start
-                note = f"تأیید کامل (diff={new_info['duration']-src_info['duration']:+.2f}s، SHA-256 OK)"
-                if opts.keep_backup:
-                    note += " | نسخه قبلی در _backup_originals"
-                self._record(
-                    state, all_videos, idx, "DONE",
-                    actual_mb=round(new_mb, 2),
-                    saved_mb=round(saved_mb, 2),
-                    saved_pct=round(saved_pct, 1),
-                    elapsed_s=round(elapsed_s, 1),
-                    final_path=str(final_path),
-                    note=note,
-                )
-                summary["done"] += 1
-                summary["freed_mb"] += saved_mb
-                self.on_progress(idx, "تکمیل شد", 100.0, 0.0, elapsed_s, 0.0, new_mb)
-                self.on_log(
-                    f"  ✅ #{idx:03d} کامل: {orig_mb:.1f} → {new_mb:.1f} MB "
-                    f"(-{saved_pct:.1f}% / صرفه‌جویی {saved_mb:.1f} MB در {elapsed_s/60:.1f} دقیقه)"
-                )
         finally:
             try:
                 if STAGING_DIR.exists() and not any(STAGING_DIR.iterdir()):
@@ -916,6 +1053,8 @@ class CompressionEngine:
                 self._running = False
                 self._paused = False
                 self._pause_event.set()
+            with self._state_lock:
+                self._state = None
             self.on_queue_state("IDLE")
             self.on_finished(summary)
 
@@ -933,24 +1072,29 @@ class CompressionEngine:
         note: str = "",
     ) -> None:
         k = str(idx)
-        entry = state["items"].get(k, {})
-        entry["status"] = status
-        entry["note"] = note
-        entry["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
-        if actual_mb is not None:
-            entry["actual_mb"] = actual_mb
-        if saved_mb is not None:
-            entry["saved_mb"] = saved_mb
-        if saved_pct is not None:
-            entry["saved_pct"] = saved_pct
-        if elapsed_s is not None:
-            entry["elapsed_s"] = elapsed_s
-        if final_path is not None:
-            entry["final_path"] = final_path
-        state["items"][k] = entry
-        save_state(state, STATE_JSON)
-        try:
-            export_csv(all_videos, state, REPORT_CSV)
-        except Exception:
-            pass
-        self.on_item_update(idx, status, dict(entry))
+        with self._state_lock:
+            entry = state["items"].get(k, {})
+            entry["status"] = status
+            entry["note"] = note
+            entry["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+            if actual_mb is not None:
+                entry["actual_mb"] = actual_mb
+            if saved_mb is not None:
+                entry["saved_mb"] = saved_mb
+            if saved_pct is not None:
+                entry["saved_pct"] = saved_pct
+            if elapsed_s is not None:
+                entry["elapsed_s"] = elapsed_s
+            if final_path is not None:
+                entry["final_path"] = final_path
+            state["items"][k] = entry
+            try:
+                save_state(state, STATE_JSON)
+            except OSError as e:
+                self.on_log(f"  ⚠ خطای ذخیره state.json برای #{idx:03d}: {e}")
+            try:
+                export_csv(all_videos, state, REPORT_CSV)
+            except Exception:
+                pass
+            snapshot = dict(entry)
+        self.on_item_update(idx, status, snapshot)

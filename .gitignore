@@ -1,7 +1,10 @@
 # Local configuration & personal media data (NEVER commit)
 config.local.json
+data/
 state.json
+audio_state.json
 progress_report.csv
+audio_report.csv
 video_plan*.json
 video_plan*.csv
 video_plan*.html

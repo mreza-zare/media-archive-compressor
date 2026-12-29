@@ -341,7 +341,12 @@ def set_video_preset(idx: int, preset: str) -> dict:
         state["items"].setdefault(k, {})["status"] = "SKIPPED"
     elif state["items"].get(k, {}).get("status") == "SKIPPED":
         state["items"][k]["status"] = "PENDING"
-    save_state(state)
+    if _engine.is_running:
+        updated = _engine.apply_override(idx, v["preset"], preset)
+        if updated is not None:
+            state["items"][k] = updated
+    else:
+        save_state(state)
     _log(f"Preset override #{idx:03d} -> {preset}")
     return {"idx": idx, "preset": preset, "status": item_status(v, state)}
 
@@ -358,11 +363,17 @@ def retry_video(idx: int) -> dict:
         raise ValueError(f"Cannot retry while status is '{st}'.")
 
     k = str(idx)
+    note = "Reset via MCP for retry"
     state["items"].setdefault(k, {})["status"] = "PENDING"
-    state["items"][k]["note"] = "Reset via MCP for retry"
+    state["items"][k]["note"] = note
     if state["preset_overrides"].get(k) == "SKIP":
         state["preset_overrides"].pop(k, None)
-    save_state(state)
+    if _engine.is_running:
+        updated = _engine.reset_pending(idx, v["preset"], note)
+        if updated is not None:
+            state["items"][k] = updated
+    else:
+        save_state(state)
     _log(f"Retry queued for #{idx:03d}")
     return {"idx": idx, "preset": effective_preset(v, state), "status": "PENDING"}
 
