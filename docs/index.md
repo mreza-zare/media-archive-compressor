@@ -1,0 +1,16 @@
+# Documentation Index
+
+Audience: users, contributors, and coding agents. Use this index to choose the sources relevant to a task. All sources below are **current**; no planned roadmaps or archived design documents are stored in this repository. Keep this index complete whenever documents are added, renamed, removed, or change status.
+
+| Document | Covers | Audience / When to read | Status |
+| --- | --- | --- | --- |
+| [README](../README.md) | Overview, profiles, 6-gate safety summary, prerequisites, configuration, GUI/MCP usage, MCP client snippet, test command, and Persian summary | Users and operators running or configuring the app | Current |
+| [product.md](product.md) | Purpose, users, problem, scope, implemented capabilities, workflows, visible rules, boundaries, and limitations | Users and contributors evaluating or changing behavior | Current |
+| [architecture.md](architecture.md) | Module layout, responsibilities, runtime configuration, data flow, persistence (`state.json`, `run.lock`, `progress_report.csv`), 6-gate pipeline, concurrency, and failure behavior | Contributors and coding agents before changing code | Current |
+| [MIT License](../LICENSE) | Reuse and distribution terms | Anyone copying or distributing this repository | Current |
+
+Notes:
+- **No `docs/database.md`:** this repository neither owns nor manages a database, schema, or migrations (it persists state in local JSON/CSV files; see [architecture.md](architecture.md#persistence-and-state)).
+- **No `AGENTS.md` yet:** root agent instructions are not currently present; if added later, link it from this index.
+- **No separate module docs:** the codebase consists of four small Python modules (`config.py`, `engine.py`, `main_gui.py`, `mcp_server.py`); technical detail lives directly in [architecture.md](architecture.md) and the source files.
+- **Runtime and private data:** `config.local.json`, `video_plan.*`, `state.json`, `progress_report.csv`, `run.lock`, `thumbs/`, `clips/`, `staging/`, `_backup_originals/`, and all media files are gitignored and excluded from this repository.

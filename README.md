@@ -196,6 +196,12 @@ Tests run inside an isolated temporary directory and never modify real media fil
 - اجرای سرور MCP (با ۱۲ ابزار کامل): `python mcp_server.py`
 - پیکربندی مسیرها از طریق متغیرهای محیطی (`VAC_PLAN_DIR` و…) یا فایل محلی `config.local.json` انجام می‌شود تا هیچ مسیر یا دیتای شخصی وارد مخزن نشود.
 
+## Documentation
+
+- [Documentation Index](docs/index.md) — map of all project documentation
+- [Product](docs/product.md) — purpose, scope, capabilities, rules, and limitations
+- [Architecture](docs/architecture.md) — component boundaries, 6-gate pipeline, state persistence, and failure recovery
+
 ## License
 
 [MIT](LICENSE)
