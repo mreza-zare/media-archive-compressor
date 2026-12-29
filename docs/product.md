@@ -55,7 +55,7 @@ Bulk re-encoding educational archives with naive presets commonly causes three f
 5. Supports instant pause/resume, graceful stop after in-flight files complete, persistent `audio_state.json`, and `audio_report.csv` export.
 
 ### Video Planner workflow
-1. Pick a root archive folder (optionally following Windows `.lnk` shortcuts up to depth 2, deduplicated by lowercase resolved path; `_backup_originals`, `_test_comparison`, and `_profile_samples` are excluded).
+1. Pick a root archive folder (optionally following Windows `.lnk` shortcuts up to depth 2, deduplicated by lowercase resolved path; `_backup_originals`, `_test_comparison`, `_profile_samples`, and `meeting-silence-tool` `<stem> - old.<ext>` / `- old2` backups are excluded).
 2. For each unique video, `planner.py` probes metadata, builds a 3×2 contact sheet (`1440×540` JPEG at `10%–85%`), computes pure-Python `160×90` pixel metrics (`flat_ratio`, `edge_ratio`, `white_ratio` at `20%, 50%, 80%`), runs real `3×5s` `libx265 CRF 28` sample encodes (`aq-mode=2:no-sao=1`, `fps=min(10, src_fps)`), and creates a 15s preview reel (`3×5s` concat with audio when present).
 3. Draft presets are marked `PENDING_REVIEW` using only per-video technical safety and pixel thresholds (no folder-name hardcoding). Low-bitrate sources (`<= 320 kbps`), small HEVC (`<= 650 kbps`), or videos where estimated encoded bitrate is `>= 80%` of source auto-downgrade to `COPY_VIDEO` (or `SKIP` when audio savings are also negligible).
 4. Writes `video_plan.json`, `video_plan.csv`, and interactive RTL Persian `video_plan.html` atomically when not cancelled, and reloads Tab 1 automatically in the GUI.

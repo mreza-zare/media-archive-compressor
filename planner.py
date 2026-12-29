@@ -4,6 +4,7 @@ import csv
 import html
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -18,6 +19,8 @@ from engine import CREATE_NO_WINDOW, _acquire_lock, _release_lock, set_prevent_s
 
 VIDEO_EXTS = {".mp4", ".mkv", ".avi", ".mov", ".webm", ".wmv", ".flv", ".m4v"}
 EXCLUDED_DIRS = {"_backup_originals", "_test_comparison", "_profile_samples"}
+# Ignore untouched backups created by meeting-silence-tool ('<stem> - old.<ext>', ' - old2', ...)
+_OLD_BACKUP_RE = re.compile(r" - old(?:[2-9]|[1-9]\d+)?$", re.IGNORECASE)
 
 PROFILE_EST = {
     "WHITEBOARD_FAINT": {"fps": 15.0, "crf": 26, "crf_mult": 1.28, "spd_mult": 0.85},
@@ -101,6 +104,8 @@ def discover_media_files(
                 lnk_candidates.append(p)
                 continue
             if ext not in exts:
+                continue
+            if _OLD_BACKUP_RE.search(p.stem):
                 continue
             fkey = str(p.resolve()).lower()
             if fkey in seen_files:

@@ -303,12 +303,14 @@ class TestEngineAndMcp(unittest.TestCase):
         (ext_dir / "linked.mp4").write_bytes(b"v2")
         (ext_dir / "linked.mp3").write_bytes(b"a2")
 
-        # Excluded folders must never appear in discovery
+        # Excluded folders and meeting-silence-tool '- old' backups must never appear in discovery
         for ex_name in ("_backup_originals", "_test_comparison", "_profile_samples"):
             d = root / ex_name
             d.mkdir()
             (d / "skip.mp4").write_bytes(b"x")
             (d / "skip.mp3").write_bytes(b"x")
+        (root / "direct - old.mp4").write_bytes(b"old")
+        (root / "direct - old2.mp3").write_bytes(b"old2")
 
         # Create real Windows .lnk pointing to ext_dir + duplicate .lnk to same dir
         ps = (
