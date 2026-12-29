@@ -75,7 +75,11 @@ MCP clients connect to `mcp_server.py` over `stdio` and can:
 
 - **Native resolution preserved:** re-encoding never downscales video width or height; outputs that do not match source dimensions are held (`HOLD`).
 - **Frame-rate floor:** `WHITEBOARD_FAINT` and `TALKING_HEAD` cap at `15 fps`; `ROOM_MIXED` and `SCREEN_SHARE` cap at `10 fps`. Sources already below a profile's target FPS keep their original frame rate (never upsampled).
-- **Audio rule (`compute_audio_action`):** sources with `0` channels produce no audio change (`NONE`); mono `<= 98 kbps` and `opus`/`vorbis` `<= 98 kbps` are copied (`COPY`); all other audio streams encode to `AAC 96 kbps` mono (`AAC_96K_MONO`).
+- **Audio rule (`compute_audio_action` / `compute_track_audio_action`):** sources with `0` channels produce no audio change (`NONE`); mono `<= 98 kbps` and `opus`/`vorbis` `<= 98 kbps` are copied (`COPY`); all other audio streams encode to `AAC 96 kbps` mono (`AAC_96K_MONO`).
+- **Multi-audio videos (`> 1` audio track):**
+  - The GUI opens a modal selection dialog listing every audio track (codec, channels, bitrate, sample rate, language/title, planned action), with a **20-second sample playback** button for each track and checkboxes to keep or remove tracks (**at least 1 track must remain selected**).
+  - Every kept track is processed according to the standard audio rule (`COPY` or `AAC 96k mono`) and verified by exact stream count in Gate 4.
+  - **Default & 1-minute timeout:** Default selection is **Track 1 kept, all other tracks removed**. If the user has not decided within **60 seconds** of the dialog opening, this default is applied automatically and processing proceeds without blocking an unattended queue. The same default (`Track 1 only`) applies in headless/MCP runs without a GUI callback, and the final track choice (including whether timeout triggered) is recorded in `state.json` and `progress_report.csv`.
 - **Video profiles (`PRESET_PARAMS`):**
   - `COPY_VIDEO`: `-c:v copy` (no video re-encode).
   - `WHITEBOARD_FAINT`: `libx265 -preset fast -crf 26 -x265-params aq-mode=2:no-sao=1`.

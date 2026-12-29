@@ -574,6 +574,7 @@ class TestEngineAndMcp(unittest.TestCase):
             fake_info = {
                 "duration": 10.0, "size": 5000, "has_video": True, "v_codec": "h264",
                 "width": 1280, "height": 720, "has_audio": True, "a_codec": "aac", "a_ch": 2,
+                "audio_streams": [{"pos": 0, "index": 1, "codec": "aac", "channels": 2, "sample_rate": 44100, "bitrate_kbps": 128.0, "language": "", "title": ""}],
             }
 
             def fake_run(cmd, idx, stage_fa, total_dur_s, opts, parse_progress):
@@ -605,6 +606,100 @@ class TestEngineAndMcp(unittest.TestCase):
         r_new = run_gate5("mmco: unref short failure\n", "brand new corrupt frame\n")
         self.assertEqual(r_new["done"], 0)
         self.assertEqual(r_new["hold"], 1)
+
+    def test_multi_audio_preview_command_and_engine(self):
+        import subprocess
+        import time
+
+        ffmpeg_bin = shutil.which(self.config.FFMPEG) or (self.config.FFMPEG if Path(self.config.FFMPEG).exists() else None)
+        if not ffmpeg_bin:
+            return
+
+        # Create a 6s COPY_VIDEO-friendly H.264 video with 2 distinct active audio tracks
+        # (track 0: mono 160k, track 1: stereo 192k -> both shrink under AAC 96k mono)
+        def make_two_track(out_path: Path):
+            subprocess.run(
+                [ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-y",
+                 "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=15:duration=6",
+                 "-f", "lavfi", "-i", "sine=frequency=440:duration=6",
+                 "-f", "lavfi", "-i", "sine=frequency=880:duration=6",
+                 "-map", "0:v:0", "-map", "1:a:0", "-map", "2:a:0",
+                 "-c:v", "libx264", "-preset", "ultrafast", "-crf", "24",
+                 "-c:a:0", "aac", "-ac:a:0", "1", "-b:a:0", "160k",
+                 "-c:a:1", "aac", "-ac:a:1", "2", "-b:a:1", "192k",
+                 "-shortest", str(out_path)],
+                check=True,
+            )
+
+        src_keep_both = self.tmp / "multi_both.mp4"
+        make_two_track(src_keep_both)
+        info = self.engine.probe_media(src_keep_both)
+        self.assertIsNotNone(info)
+        self.assertEqual(len(info["audio_streams"]), 2)
+        self.assertEqual(info["audio_streams"][0]["channels"], 1)
+        self.assertEqual(info["audio_streams"][1]["channels"], 2)
+
+        # Preview extraction works for both tracks
+        for pos in (0, 1):
+            prev = self.staging_dir / f"prev_{pos}.tmp.mp3"
+            self.assertTrue(self.engine.extract_audio_preview(src_keep_both, pos, info["duration"], prev, preview_s=3.0))
+            self.assertGreater(prev.stat().st_size, 1000)
+
+        # Per-stream command builder checks
+        cmd_both = self.engine.build_ffmpeg_command(
+            {"path": str(src_keep_both), "src_fps": 15.0, "src_a_codec": "aac", "src_a_ch": 1, "src_a_kbps": 160},
+            "COPY_VIDEO",
+            self.staging_dir / "out_both.mp4",
+            audio_tracks=[0, 1],
+            audio_streams=info["audio_streams"],
+        )
+        self.assertIn("0:a:0", cmd_both)
+        self.assertIn("0:a:1", cmd_both)
+        self.assertIn("-c:a:0", cmd_both)
+        self.assertIn("-c:a:1", cmd_both)
+
+        # Engine run keeping BOTH tracks -> Gate 4 verifies 2 output audio streams
+        v_both = dict(self.videos[0], idx=20, path=str(src_keep_both), preset="COPY_VIDEO")
+        res_both = []
+        eng_both = self.engine.CompressionEngine(
+            on_log=lambda m: None,
+            on_item_update=lambda *a: None,
+            on_progress=lambda *a: None,
+            on_queue_state=lambda s: None,
+            on_finished=res_both.append,
+            on_choose_audio_tracks=lambda idx, name, p, dur, st: ([0, 1], False),
+        )
+        eng_both.start([v_both], self.engine.default_state(), [v_both], self.engine.RunOptions(prevent_sleep=False))
+        t0 = time.time()
+        while eng_both.is_running and time.time() - t0 < 30:
+            time.sleep(0.1)
+        self.assertEqual(res_both[0]["done"], 1)
+        after_both = self.engine.probe_media(src_keep_both)
+        self.assertEqual(len(after_both["audio_streams"]), 2)
+        self.assertTrue(all(s["channels"] == 1 for s in after_both["audio_streams"]))
+        self.assertIn("[1, 2]", self.engine.load_state(recover=False)["items"]["20"]["note"])
+
+        # Engine run simulating 60s timeout -> applies default [0] (1 track) and records note
+        src_timeout = self.tmp / "multi_timeout.mp4"
+        make_two_track(src_timeout)
+        v_to = dict(self.videos[0], idx=21, path=str(src_timeout), preset="COPY_VIDEO")
+        res_to = []
+        eng_to = self.engine.CompressionEngine(
+            on_log=lambda m: None,
+            on_item_update=lambda *a: None,
+            on_progress=lambda *a: None,
+            on_queue_state=lambda s: None,
+            on_finished=res_to.append,
+            on_choose_audio_tracks=lambda idx, name, p, dur, st: ([0], True),
+        )
+        eng_to.start([v_to], self.engine.default_state(), [v_to], self.engine.RunOptions(prevent_sleep=False))
+        t0 = time.time()
+        while eng_to.is_running and time.time() - t0 < 30:
+            time.sleep(0.1)
+        self.assertEqual(res_to[0]["done"], 1)
+        after_to = self.engine.probe_media(src_timeout)
+        self.assertEqual(len(after_to["audio_streams"]), 1)
+        self.assertIn("پیش‌فرض پس از ۶۰ ثانیه", self.engine.load_state(recover=False)["items"]["21"]["note"])
 
 
 if __name__ == "__main__":

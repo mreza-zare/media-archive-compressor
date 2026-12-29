@@ -13,6 +13,7 @@ from PyQt5.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
+    QDialog,
     QFileDialog,
     QFrame,
     QHBoxLayout,
@@ -53,10 +54,13 @@ from engine import (
     VALID_PRESETS,
     CompressionEngine,
     RunOptions,
+    _safe_unlink,
     build_queue,
     cleanup_temp_files,
+    compute_track_audio_action,
     effective_preset,
     export_csv,
+    extract_audio_preview,
     get_drive_free_gb,
     item_status,
     load_plan,
@@ -204,6 +208,226 @@ class Bridge(QObject):
     progress = pyqtSignal(int, str, float, float, float, float, float)
     queue_state = pyqtSignal(str)
     finished = pyqtSignal(dict)
+    choose_audio = pyqtSignal(object)
+
+
+class PreviewBridge(QObject):
+    ready = pyqtSignal(int, str, bool)
+
+
+class MultiAudioDialog(QDialog):
+    """Prompts the user to audition and keep/remove tracks on multi-audio videos (60s auto-default)."""
+
+    def __init__(
+        self,
+        parent: QWidget,
+        idx: int,
+        video_name: str,
+        src_path: Path,
+        duration_s: float,
+        audio_streams: List[dict],
+        timeout_s: int = 60,
+    ):
+        super().__init__(parent)
+        self.setWindowTitle(f"انتخاب ترک‌های صوتی — #{idx:03d}")
+        self.setLayoutDirection(Qt.RightToLeft)
+        self.setMinimumWidth(760)
+        self.setModal(True)
+
+        self.idx = idx
+        self.src_path = src_path
+        self.duration_s = duration_s
+        self.audio_streams = audio_streams
+        self.remaining_s = timeout_s
+        self.timed_out = False
+        self.selected_positions: List[int] = [0]
+        self._preview_files: List[Path] = []
+        self._play_buttons: Dict[int, QPushButton] = {}
+        self._checks: Dict[int, QCheckBox] = {}
+        self._preview_bridge = PreviewBridge()
+        self._preview_bridge.ready.connect(self._on_preview_ready)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(16, 14, 16, 14)
+        lay.setSpacing(10)
+
+        lbl_head = QLabel(f"این ویدئو دارای {len(audio_streams)} ترک صوتی است:")
+        lbl_head.setObjectName("sectionTitle")
+        lbl_name = QLabel(video_name)
+        lbl_name.setWordWrap(True)
+        lbl_name.setLayoutDirection(Qt.LeftToRight)
+        lbl_name.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        lbl_name.setStyleSheet("color:#cbd5e1;")
+        lay.addWidget(lbl_head)
+        lay.addWidget(lbl_name)
+
+        lbl_hint = QLabel(
+            "می‌توانید نمونه ۲۰ ثانیه‌ای هر ترک را پخش و مقایسه کنید و ترک‌هایی که نمی‌خواهید را حذف کنید "
+            "(حداقل یک ترک باید باقی بماند). ترک‌های باقی‌مانده طبق تنظیم استاندارد پردازش می‌شوند."
+        )
+        lbl_hint.setWordWrap(True)
+        lbl_hint.setStyleSheet("color:#94a3b8; font-size:9pt;")
+        lay.addWidget(lbl_hint)
+
+        self.lbl_timer = QLabel("")
+        self.lbl_timer.setStyleSheet("color:#fbbf24; font-weight:700;")
+        lay.addWidget(self.lbl_timer)
+
+        for i, s in enumerate(audio_streams):
+            pos = int(s["pos"])
+            card = QFrame()
+            card.setObjectName("card")
+            row = QHBoxLayout(card)
+            row.setContentsMargins(14, 10, 14, 10)
+            row.setSpacing(12)
+
+            chk = QCheckBox(f"نگه داشتن و پردازش ترک {pos + 1}")
+            chk.setChecked(pos == 0)
+            chk.setStyleSheet("background: transparent;")
+            chk.toggled.connect(lambda checked, p=pos: self._on_check_toggled(p, checked))
+            self._checks[pos] = chk
+
+            ch_txt = "mono" if s["channels"] == 1 else ("stereo" if s["channels"] == 2 else f"{s['channels']}ch")
+            br_txt = f"{s['bitrate_kbps']:.0f} kbps" if s["bitrate_kbps"] else "unknown"
+            sr_txt = f"{s['sample_rate']} Hz" if s["sample_rate"] else ""
+            act = compute_track_audio_action(s)
+            extra = " | ".join(x for x in (s.get("language", ""), s.get("title", "")) if x and x != "und")
+            meta_txt = f"{s['codec'].upper()} | {ch_txt} | {br_txt} | {sr_txt} → {act}"
+            if extra:
+                meta_txt += f" ({extra})"
+            lbl_meta = QLabel(meta_txt)
+            lbl_meta.setLayoutDirection(Qt.LeftToRight)
+            lbl_meta.setAlignment(Qt.AlignCenter)
+            lbl_meta.setStyleSheet("background: transparent; color:#e2e8f0;")
+
+            btn_play = QPushButton("▶ پخش نمونه")
+            btn_play.clicked.connect(lambda _=False, p=pos: self._on_play_track(p))
+            self._play_buttons[pos] = btn_play
+
+            row.addWidget(chk)
+            row.addWidget(lbl_meta, 1)
+            row.addWidget(btn_play)
+            lay.addWidget(card)
+
+        self.lbl_warn = QLabel("")
+        self.lbl_warn.setStyleSheet("color:#f87171;")
+        lay.addWidget(self.lbl_warn)
+
+        btn_row = QHBoxLayout()
+        btn_default = QPushButton("اعمال پیش‌فرض (فقط ترک ۱)")
+        btn_default.clicked.connect(self._apply_default)
+        btn_ok = QPushButton("تأیید و ادامه پردازش")
+        btn_ok.setObjectName("btnStart")
+        btn_ok.clicked.connect(self._on_confirm)
+        btn_row.addWidget(btn_default)
+        btn_row.addStretch(1)
+        btn_row.addWidget(btn_ok)
+        lay.addLayout(btn_row)
+
+        self._sync_min_one_state()
+        self._update_timer_label()
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self._on_tick)
+        self._timer.start(1000)
+
+    def _update_timer_label(self):
+        self.lbl_timer.setText(
+            f"⏱ زمان باقی‌مانده تا اعمال خودکار پیش‌فرض (پردازش ترک ۱ و حذف سایر ترک‌ها): {self.remaining_s} ثانیه"
+        )
+
+    def _on_tick(self):
+        self.remaining_s -= 1
+        if self.remaining_s <= 0:
+            self._timer.stop()
+            self.timed_out = True
+            self.selected_positions = [0]
+            self.accept()
+            return
+        self._update_timer_label()
+
+    def _checked_positions(self) -> List[int]:
+        return sorted(pos for pos, chk in self._checks.items() if chk.isChecked())
+
+    def _sync_min_one_state(self):
+        checked = self._checked_positions()
+        if len(checked) == 1:
+            self.lbl_warn.setText("حداقل یک ترک صوتی باید باقی بماند.")
+        else:
+            self.lbl_warn.setText("")
+
+    def _on_check_toggled(self, pos: int, checked: bool):
+        if not checked and not self._checked_positions():
+            chk = self._checks[pos]
+            chk.blockSignals(True)
+            chk.setChecked(True)
+            chk.blockSignals(False)
+            self.lbl_warn.setText("امکان حذف آخرین ترک باقی‌مانده وجود ندارد — حداقل ۱ ترک لازم است.")
+            return
+        self._sync_min_one_state()
+
+    def _on_play_track(self, pos: int):
+        btn = self._play_buttons[pos]
+        btn.setEnabled(False)
+        btn.setText("در حال آماده‌سازی...")
+        out_mp3 = config.STAGING_DIR / f"preview_a{self.idx}_t{pos}.tmp.mp3"
+        if out_mp3 not in self._preview_files:
+            self._preview_files.append(out_mp3)
+
+        def _worker():
+            ok = extract_audio_preview(self.src_path, pos, self.duration_s, out_mp3)
+            self._preview_bridge.ready.emit(pos, str(out_mp3), ok)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_preview_ready(self, pos: int, path_str: str, ok: bool):
+        btn = self._play_buttons.get(pos)
+        if btn:
+            btn.setEnabled(True)
+            btn.setText("▶ پخش نمونه")
+        if ok:
+            try:
+                _open_path(Path(path_str))
+            except Exception as e:
+                self.lbl_warn.setText(f"خطا در باز کردن پخش‌کننده: {e}")
+        else:
+            self.lbl_warn.setText(f"استخراج نمونه صوتی ترک {pos + 1} ناموفق بود.")
+
+    def _apply_default(self):
+        self._timer.stop()
+        self.timed_out = False
+        self.selected_positions = [0]
+        self.accept()
+
+    def _on_confirm(self):
+        checked = self._checked_positions()
+        if not checked:
+            self.lbl_warn.setText("حداقل یک ترک صوتی باید باقی بماند.")
+            return
+        self._timer.stop()
+        self.timed_out = False
+        self.selected_positions = checked
+        self.accept()
+
+    def reject(self):
+        self._timer.stop()
+        self.timed_out = False
+        self.selected_positions = [0]
+        super().reject()
+
+    def closeEvent(self, event):
+        self._timer.stop()
+        self._cleanup_previews()
+        super().closeEvent(event)
+
+    def accept(self):
+        self._timer.stop()
+        self._cleanup_previews()
+        super().accept()
+
+    def _cleanup_previews(self):
+        # Leave brief room if OS media player is still reading? Clean up best-effort via _safe_unlink
+        for p in self._preview_files:
+            _safe_unlink(p, retries=2)
 
 
 class AudioBridge(QObject):
@@ -243,6 +467,7 @@ class MainWindow(QMainWindow):
         self.bridge.progress.connect(self._on_progress)
         self.bridge.queue_state.connect(self._on_queue_state)
         self.bridge.finished.connect(self._on_finished)
+        self.bridge.choose_audio.connect(self._on_choose_audio)
 
         self.engine = CompressionEngine(
             on_log=self.bridge.log.emit,
@@ -250,6 +475,7 @@ class MainWindow(QMainWindow):
             on_progress=self.bridge.progress.emit,
             on_queue_state=self.bridge.queue_state.emit,
             on_finished=self.bridge.finished.emit,
+            on_choose_audio_tracks=self._request_audio_track_choice,
         )
 
         self.audio_state: dict = load_audio_state()
@@ -1279,6 +1505,41 @@ class MainWindow(QMainWindow):
             export_csv(self.videos, self.state)
         except Exception:
             pass
+
+    def _request_audio_track_choice(
+        self, idx: int, video_name: str, src_path: Path, duration_s: float, audio_streams: List[dict]
+    ):
+        ev = threading.Event()
+        req = {
+            "idx": idx,
+            "name": video_name,
+            "src": src_path,
+            "dur": duration_s,
+            "streams": audio_streams,
+            "event": ev,
+            "result": ([0], True),
+        }
+        self.bridge.choose_audio.emit(req)
+        ev.wait(timeout=70.0)
+        return req["result"]
+
+    def _on_choose_audio(self, req: dict):
+        try:
+            dlg = MultiAudioDialog(
+                self,
+                req["idx"],
+                req["name"],
+                req["src"],
+                req["dur"],
+                req["streams"],
+                timeout_s=60,
+            )
+            dlg.exec_()
+            req["result"] = (dlg.selected_positions, dlg.timed_out)
+        except Exception:
+            req["result"] = ([0], True)
+        finally:
+            req["event"].set()
 
     def _append_log(self, text: str):
         self.log_box.appendPlainText(f"[{time.strftime('%H:%M:%S')}] {text}")

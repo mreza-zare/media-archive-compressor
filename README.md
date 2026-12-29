@@ -12,6 +12,10 @@ A safe, resumable desktop GUI and MCP server for planning and compressing large 
 
 All re-encoding profiles preserve the **full native resolution** and use `libx265` with `aq-mode=2:no-sao=1` to protect fine edges and faint marker strokes. Audio defaults to **AAC 96 kbps mono** (and copies mono `<= 98 kbps` or Opus/Vorbis `<= 98 kbps` untouched).
 
+**Multi-audio videos (`> 1` audio track):**
+- In the **Desktop GUI**, a decision dialog opens showing each track's specs with a **20-second preview playback button** and keep/remove checkboxes (**at least 1 track must remain**; all kept tracks are processed with the standard audio rule).
+- **Default & 1-minute timeout:** Track 1 is checked and all other tracks are unchecked by default. If no decision is submitted within **60 seconds** of the dialog opening (or when running headless via MCP without a GUI), the app automatically applies the default (**process Track 1, remove all other tracks**) and continues the queue so unattended runs never hang.
+
 | Profile | Video Settings | Audio Settings | Use Case |
 | --- | --- | --- | --- |
 | `COPY_VIDEO` | `-c:v copy` (untouched) | `AAC 96k mono` or `copy` | Already low-bitrate videos (`<= 320 kbps`), small HEVC, or `< 20%` video savings |
@@ -213,6 +217,7 @@ Tests run inside an isolated temporary directory and never modify real media fil
 این ابزار برای فشرده‌سازی ایمن و قابل توقف/ادامه آرشیوهای ویدئویی آموزشی ساخته شده است؛ رزولوشن کامل اصلی حفظ می‌شود، برای وایت‌بورد کم‌رنگ و گفت‌وگوی نزدیک حداقل `15fps` و برای اشتراک صفحه و دوربین اتاق `10fps` اعمال می‌شود و صدای ویدئوها به `AAC 96k` مونو (یا `copy` در صورت کم‌حجم بودن) تبدیل می‌گردد. هر فایل پیش از جایگزینی **۶ مرحله کنترل سلامت** (فضای دیسک، انکود موقت، کاهش واقعی حجم، تطابق استریم و مدت‌زمان، دیکود کامل و تأیید **SHA-256**) را طی می‌کند.
 
 - اجرای رابط گرافیکی: `python main_gui.py` یا `Start Video Compressor.bat` (۳ تب: فشرده‌سازی ویدئوها، فشرده‌سازی صوتی `MP3 64k Mono` با رد خودکار `≤ 72 kbps`، و اسکن و پلن‌ساز ویدئو با پشتیبانی از شورتکات‌های `.lnk`، تست واقعی `3×5s`، تصویر ۶ فریمی، کلیپ ۱۵ ثانیه‌ای، تولید `video_plan.{json,csv,html}` و پاک‌سازی ایمن فایل‌های موقت)
+- **ویدئوهای چند‌ترک صوتی (`> 1` ترک):** در GUI پنجره انتخاب ترک با دکمه پخش نمونه ۲۰ ثانیه‌ای و امکان حذف ترک (با حفظ حداقل ۱ ترک) باز می‌شود؛ تنظیم پیش‌فرض **پردازش ترک ۱ و حذف سایر ترک‌ها** است و اگر تا **۱ دقیقه** تصمیمی ثبت نشود (یا در اجرای بدون GUI از طریق MCP)، همین پیش‌فرض به‌صورت خودکار اعمال و صف ادامه می‌یابد.
 - اجرای سرور MCP (با ۲۳ ابزار کامل: ۱۲ ابزار ویدئو + ۷ ابزار صوتی + ۴ ابزار پلن‌ساز و پاک‌سازی): `python mcp_server.py`
 - پیکربندی مسیرها از طریق متغیرهای محیطی (`VAC_PLAN_DIR` و…) یا فایل محلی `config.local.json` انجام می‌شود تا هیچ مسیر یا دیتای شخصی وارد مخزن نشود.
 

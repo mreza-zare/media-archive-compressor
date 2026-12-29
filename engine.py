@@ -153,12 +153,28 @@ def probe_media(path: Path, timeout: int = 60) -> Optional[dict]:
     except Exception:
         return None
     fmt = data.get("format", {})
+    streams = data.get("streams", [])
     v = next(
-        (s for s in data.get("streams", [])
+        (s for s in streams
          if s.get("codec_type") == "video" and s.get("disposition", {}).get("attached_pic", 0) == 0),
         None,
     )
-    a = next((s for s in data.get("streams", []) if s.get("codec_type") == "audio"), None)
+    raw_audio = [s for s in streams if s.get("codec_type") == "audio"]
+    audio_streams: List[dict] = []
+    for pos, s in enumerate(raw_audio):
+        tags = s.get("tags") or {}
+        br = float(s["bit_rate"]) / 1000.0 if s.get("bit_rate") else 0.0
+        audio_streams.append({
+            "pos": pos,
+            "index": int(s.get("index") or 0),
+            "codec": str(s.get("codec_name") or "").lower(),
+            "channels": int(s.get("channels") or 0),
+            "sample_rate": int(s.get("sample_rate") or 0),
+            "bitrate_kbps": round(br, 1),
+            "language": str(tags.get("language") or ""),
+            "title": str(tags.get("title") or ""),
+        })
+    a = raw_audio[0] if raw_audio else None
     return {
         "duration": float(fmt.get("duration") or 0.0),
         "size": path.stat().st_size if path.exists() else 0,
@@ -169,7 +185,42 @@ def probe_media(path: Path, timeout: int = 60) -> Optional[dict]:
         "has_audio": a is not None,
         "a_codec": a.get("codec_name", "") if a else "",
         "a_ch": int(a.get("channels") or 0) if a else 0,
+        "audio_streams": audio_streams,
     }
+
+
+def compute_track_audio_action(stream_info: dict) -> str:
+    ch = int(stream_info.get("channels") or 0)
+    br = float(stream_info.get("bitrate_kbps") or 0)
+    codec = str(stream_info.get("codec") or "").lower()
+    if ch == 0:
+        return "NONE"
+    if (ch == 1 and 0 < br <= 98) or (codec in ("opus", "vorbis") and 0 < br <= 98):
+        return "COPY"
+    return "AAC_96K_MONO"
+
+
+def extract_audio_preview(src: Path, audio_pos: int, duration_s: float, out_mp3: Path, preview_s: float = 20.0) -> bool:
+    """Extract a short MP3 clip of one audio track so the user can listen and compare."""
+    out_mp3.parent.mkdir(parents=True, exist_ok=True)
+    _safe_unlink(out_mp3)
+    start_s = min(300.0, max(0.0, duration_s * 0.25)) if duration_s > preview_s + 5.0 else 0.0
+    seg_s = min(preview_s, duration_s) if duration_s > 0 else preview_s
+    cmd = [
+        config.FFMPEG, "-hide_banner", "-loglevel", "error", "-y",
+        "-ss", f"{start_s:.2f}", "-t", f"{seg_s:.2f}",
+        "-i", str(src),
+        "-map", f"0:a:{int(audio_pos)}", "-vn",
+        "-c:a", "libmp3lame", "-b:a", "96k",
+        str(out_mp3),
+    ]
+    kwargs = {"creationflags": CREATE_NO_WINDOW} if sys.platform == "win32" else {}
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=45, **kwargs)
+        return res.returncode == 0 and out_mp3.exists() and out_mp3.stat().st_size > 0
+    except (subprocess.TimeoutExpired, OSError):
+        _safe_unlink(out_mp3)
+        return False
 
 
 def load_plan(plan_path: Optional[Path] = None) -> List[dict]:
@@ -487,15 +538,27 @@ def build_queue(
     return cands
 
 
-def build_ffmpeg_command(video: dict, preset: str, out_path: Path) -> List[str]:
+def build_ffmpeg_command(
+    video: dict,
+    preset: str,
+    out_path: Path,
+    audio_tracks: Optional[List[int]] = None,
+    audio_streams: Optional[List[dict]] = None,
+) -> List[str]:
     src = Path(video["path"])
     cmd = [
         config.FFMPEG, "-hide_banner", "-loglevel", "error", "-y",
         "-progress", "pipe:1", "-nostats",
         "-i", str(src),
-        "-map", "0:v:0", "-map", "0:a:0?",
-        "-map_metadata", "0",
+        "-map", "0:v:0",
     ]
+    if audio_tracks is not None:
+        for pos in audio_tracks:
+            cmd += ["-map", f"0:a:{int(pos)}"]
+    else:
+        cmd += ["-map", "0:a:0?"]
+    cmd += ["-map_metadata", "0"]
+
     if preset == "COPY_VIDEO":
         cmd += ["-c:v", "copy"]
     else:
@@ -508,11 +571,21 @@ def build_ffmpeg_command(video: dict, preset: str, out_path: Path) -> List[str]:
             "-tag:v", "hvc1",
         ]
 
-    a_act = compute_audio_action(video)
-    if a_act == "COPY":
-        cmd += ["-c:a", "copy"]
-    elif a_act == "AAC_96K_MONO":
-        cmd += ["-c:a", "aac", "-ac", "1", "-b:a", "96k"]
+    if audio_tracks is not None:
+        by_pos = {int(s["pos"]): s for s in (audio_streams or [])}
+        for out_i, pos in enumerate(audio_tracks):
+            s_info = by_pos.get(int(pos))
+            a_act = compute_track_audio_action(s_info) if s_info else compute_audio_action(video)
+            if a_act == "COPY":
+                cmd += [f"-c:a:{out_i}", "copy"]
+            elif a_act == "AAC_96K_MONO":
+                cmd += [f"-c:a:{out_i}", "aac", f"-ac:a:{out_i}", "1", f"-b:a:{out_i}", "96k"]
+    else:
+        a_act = compute_audio_action(video)
+        if a_act == "COPY":
+            cmd += ["-c:a", "copy"]
+        elif a_act == "AAC_96K_MONO":
+            cmd += ["-c:a", "aac", "-ac", "1", "-b:a", "96k"]
 
     cmd += ["-write_tmcd", "0", "-movflags", "+faststart", str(out_path)]
     return cmd
@@ -535,12 +608,14 @@ class CompressionEngine:
         on_progress: Callable[[int, str, float, float, float, float, float], None],
         on_queue_state: Callable[[str], None],
         on_finished: Callable[[dict], None],
+        on_choose_audio_tracks: Optional[Callable[[int, str, Path, float, List[dict]], Tuple[List[int], bool]]] = None,
     ):
         self.on_log = on_log
         self.on_item_update = on_item_update
         self.on_progress = on_progress
         self.on_queue_state = on_queue_state
         self.on_finished = on_finished
+        self.on_choose_audio_tracks = on_choose_audio_tracks
 
         self._lock = threading.Lock()
         self._state_lock = threading.Lock()
@@ -835,12 +910,49 @@ class CompressionEngine:
                         self.on_log(f"  ⚠ توقف روی #{idx:03d}: {note}")
                         break
 
+                    # Multi-audio detection: ask user (with 60s default -> Track 1 only)
+                    src_audio_streams = src_info.get("audio_streams") or []
+                    selected_audio_tracks: Optional[List[int]] = None
+                    multi_audio_note = ""
+                    if len(src_audio_streams) > 1:
+                        if self.on_choose_audio_tracks is not None:
+                            self.on_log(
+                                f"  🎧 #{idx:03d} دارای {len(src_audio_streams)} ترک صوتی است — در انتظار انتخاب کاربر (پیش‌فرض پس از ۶۰ ثانیه: فقط ترک ۱)..."
+                            )
+                            chosen, timed_out = self.on_choose_audio_tracks(
+                                idx, video["name"], src, src_info["duration"], src_audio_streams
+                            )
+                            valid_pos = {int(s["pos"]) for s in src_audio_streams}
+                            cleaned = sorted({int(p) for p in (chosen or []) if int(p) in valid_pos})
+                            if not cleaned:
+                                cleaned = [0]
+                            selected_audio_tracks = cleaned
+                            human_tracks = ", ".join(str(p + 1) for p in cleaned)
+                            if timed_out:
+                                multi_audio_note = f" | ترک‌های صوتی: [{human_tracks}] (پیش‌فرض پس از ۶۰ ثانیه)"
+                                self.on_log(f"  ⏱ #{idx:03d} زمان تصمیم تمام شد — اعمال پیش‌فرض (فقط ترک {human_tracks}).")
+                            else:
+                                multi_audio_note = f" | ترک‌های صوتی: [{human_tracks}] (انتخاب کاربر)"
+                                self.on_log(f"  ✔ #{idx:03d} ترک‌های صوتی انتخاب‌شده: [{human_tracks}].")
+                        else:
+                            selected_audio_tracks = [0]
+                            multi_audio_note = " | ترک‌های صوتی: [1] (پیش‌فرض بدون رابط کاربری)"
+                            self.on_log(
+                                f"  ℹ #{idx:03d} دارای {len(src_audio_streams)} ترک صوتی است — حالت بدون GUI، اعمال پیش‌فرض (فقط ترک ۱)."
+                            )
+
                     _safe_unlink(staged_tmp)
                     t_file_start = time.time()
 
                     # GATE 1 & 2: Encode
                     self._record(state, all_videos, idx, "ENCODING", note="در حال انکود...")
-                    cmd = build_ffmpeg_command(video, preset, staged_tmp)
+                    cmd = build_ffmpeg_command(
+                        video,
+                        preset,
+                        staged_tmp,
+                        audio_tracks=selected_audio_tracks,
+                        audio_streams=src_audio_streams if selected_audio_tracks is not None else None,
+                    )
                     rc, err = self._run_subprocess_monitored(
                         cmd, idx, "انکود", src_info["duration"], opts, parse_progress=True
                     )
@@ -871,15 +983,25 @@ class CompressionEngine:
                     # GATE 4: Stream & duration check
                     self._record(state, all_videos, idx, "VERIFYING", note="در حال بررسی مشخصات و دیکود کامل...")
                     new_info = probe_media(staged_tmp)
+                    expected_a_count = (
+                        len(selected_audio_tracks)
+                        if selected_audio_tracks is not None
+                        else (1 if src_info["has_audio"] else 0)
+                    )
+                    actual_a_count = len(new_info.get("audio_streams") or [])
                     if (
                         not new_info
                         or not new_info["has_video"]
                         or new_info["width"] != src_info["width"]
                         or new_info["height"] != src_info["height"]
                         or (src_info["has_audio"] and not new_info["has_audio"])
+                        or actual_a_count != expected_a_count
                     ):
                         _safe_unlink(staged_tmp)
-                        note = f"عدم تطابق استریم/رزولوشن (قبل {src_info['width']}x{src_info['height']}، بعد {new_info})"
+                        note = (
+                            f"عدم تطابق استریم/رزولوشن (قبل {src_info['width']}x{src_info['height']}، "
+                            f"ترک صوتی موردانتظار {expected_a_count}، واقعی {actual_a_count})"
+                        )
                         self._record(state, all_videos, idx, "HOLD", note=note)
                         summary["hold"] += 1
                         self.on_log(f"  ⚠ #{idx:03d} HOLD: {note}")
@@ -1010,6 +1132,8 @@ class CompressionEngine:
                     saved_pct = (saved_mb / orig_mb * 100.0) if orig_mb > 0 else 0.0
                     elapsed_s = time.time() - t_file_start
                     note = f"تأیید کامل (diff={new_info['duration']-src_info['duration']:+.2f}s، SHA-256 OK)"
+                    if multi_audio_note:
+                        note += multi_audio_note
                     if preexisting_warn:
                         note += " | هشدار قدیمی منبع"
                     if opts.keep_backup:
