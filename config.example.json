@@ -1,0 +1,6 @@
+{
+  "plan_dir": "./data",
+  "staging_dir": "./staging",
+  "ffmpeg": "ffmpeg",
+  "ffprobe": "ffprobe"
+}

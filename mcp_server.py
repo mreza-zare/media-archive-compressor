@@ -1,0 +1,408 @@
+"""Simple, transparent, full-control MCP server (stdio) for Video Archive Compressor."""
+
+import collections
+import threading
+import time
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from mcp.server.fastmcp import FastMCP
+
+import config
+from engine import (
+    VALID_PRESETS,
+    CompressionEngine,
+    RunOptions,
+    build_ffmpeg_command,
+    build_queue,
+    effective_preset,
+    export_csv,
+    get_drive_free_gb,
+    item_status,
+    load_plan,
+    load_state,
+    save_state,
+)
+
+mcp = FastMCP(
+    "video-archive-compressor",
+    instructions=(
+        "Manage and safely run a reviewed video compression plan (video_plan.json). "
+        "Use get_status/list_videos/get_video/get_summary to inspect, "
+        "set_video_preset/retry_video to adjust, and start_queue/toggle_pause/"
+        "stop_after_current/cancel_current to control safe 6-gate processing. "
+        "Every replacement verifies full decode, duration match, and SHA-256."
+    ),
+)
+
+_lock = threading.Lock()
+_logs: "collections.deque[str]" = collections.deque(maxlen=300)
+_queue_state = "IDLE"
+_active_progress: Dict[str, Any] = {}
+_last_summary: Optional[Dict[str, Any]] = None
+_active_state: Optional[dict] = None
+_active_videos: Optional[List[dict]] = None
+
+
+def _log(msg: str) -> None:
+    with _lock:
+        _logs.append(f"[{time.strftime('%H:%M:%S')}] {msg}")
+
+
+def _on_item_update(idx: int, status: str, entry: dict) -> None:
+    with _lock:
+        if _active_state is not None:
+            _active_state["items"][str(idx)] = entry
+
+
+def _on_progress(
+    idx: int, stage: str, pct: float, spd: float, elapsed: float, eta: float, cur_mb: float
+) -> None:
+    with _lock:
+        _active_progress.clear()
+        _active_progress.update({
+            "idx": idx,
+            "stage": stage,
+            "pct": round(pct, 1),
+            "speed_x": round(spd, 2),
+            "elapsed_s": round(elapsed, 1),
+            "eta_s": round(eta, 1),
+            "cur_out_mb": round(cur_mb, 2),
+        })
+
+
+def _on_queue_state(code: str) -> None:
+    global _queue_state
+    with _lock:
+        _queue_state = code
+        if code == "IDLE":
+            _active_progress.clear()
+
+
+def _on_finished(summary: dict) -> None:
+    global _last_summary
+    with _lock:
+        _last_summary = dict(summary)
+    _log(
+        f"Queue finished — done={summary['done']}, hold={summary['hold']}, "
+        f"failed={summary['failed']}, cancelled={summary['cancelled']}, "
+        f"freed_mb={summary['freed_mb']:.1f}"
+    )
+
+
+_engine = CompressionEngine(
+    on_log=_log,
+    on_item_update=_on_item_update,
+    on_progress=_on_progress,
+    on_queue_state=_on_queue_state,
+    on_finished=_on_finished,
+)
+
+
+def _snapshot() -> tuple[List[dict], dict]:
+    if not config.PLAN_JSON.exists():
+        raise FileNotFoundError(f"Plan file not found: {config.PLAN_JSON} (set VAC_PLAN_DIR or config.local.json)")
+    videos = load_plan()
+    with _lock:
+        if _engine.is_running and _active_state is not None:
+            return videos, _active_state
+    # Refresh from disk so changes made in GUI are reflected immediately
+    return videos, load_state()
+
+
+def _drive_report(videos: List[dict]) -> Dict[str, float]:
+    drives: Dict[str, float] = {}
+    targets = [str(config.STAGING_DIR)] + [str(v.get("drive") or Path(v["path"]).drive) for v in videos]
+    for target in targets:
+        key = target[:2].upper() if len(target) >= 2 and target[1] == ":" else target
+        if not key or key in drives:
+            continue
+        free_gb = get_drive_free_gb(target)
+        if free_gb is not None:
+            drives[key] = round(free_gb, 2)
+    return drives
+
+
+@mcp.tool()
+def get_status() -> dict:
+    """Return live queue state, active job progress, overall counts, savings, and free drive space."""
+    videos, state = _snapshot()
+    counts: Dict[str, int] = {}
+    saved_mb = 0.0
+    rem_min = 0.0
+    for v in videos:
+        st = item_status(v, state)
+        counts[st] = counts.get(st, 0) + 1
+        entry = state["items"].get(str(v["idx"]), {})
+        if st == "DONE":
+            saved_mb += float(entry.get("saved_mb", 0.0))
+        elif st in ("PENDING", "ENCODING", "VERIFYING", "REPLACING") and effective_preset(v, state) != "SKIP":
+            rem_min += float(v.get("est_encode_min", 0.0))
+
+    with _lock:
+        q_state = _queue_state
+        prog = dict(_active_progress)
+        last_sum = dict(_last_summary) if _last_summary else None
+
+    return {
+        "queue_state": q_state,
+        "total_videos": len(videos),
+        "counts": counts,
+        "actual_saved_gb": round(saved_mb / 1024.0, 2),
+        "est_remaining_hours": round(rem_min / 60.0, 2),
+        "active_job": prog or None,
+        "last_run_summary": last_sum,
+        "free_space_gb": _drive_report(videos),
+        "plan_dir": str(config.PLAN_DIR),
+        "staging_dir": str(config.STAGING_DIR),
+    }
+
+
+@mcp.tool()
+def list_videos(
+    group: Optional[str] = None,
+    preset: Optional[str] = None,
+    status: Optional[str] = None,
+    has_whiteboard: Optional[bool] = None,
+    limit: int = 50,
+    offset: int = 0,
+) -> dict:
+    """List and filter videos from the plan with current status, preset, and size estimates."""
+    videos, state = _snapshot()
+    matched = []
+    for v in videos:
+        ep = effective_preset(v, state)
+        st = item_status(v, state)
+        if group and v.get("group") != group:
+            continue
+        if preset and ep != preset:
+            continue
+        if status and st != status:
+            continue
+        if has_whiteboard is not None and bool(v.get("has_whiteboard")) != has_whiteboard:
+            continue
+        entry = state["items"].get(str(v["idx"]), {})
+        matched.append({
+            "idx": v["idx"],
+            "name": v["name"],
+            "group": v["group"],
+            "preset": ep,
+            "status": st,
+            "orig_mb": v["orig_mb"],
+            "est_mb": v["est_mb"],
+            "actual_mb": entry.get("actual_mb"),
+            "est_saved_pct": v["est_saved_pct"],
+            "actual_saved_pct": entry.get("saved_pct"),
+            "est_encode_min": v["est_encode_min"],
+            "has_whiteboard": bool(v.get("has_whiteboard")),
+            "has_small_text": bool(v.get("has_small_text")),
+            "motion": v.get("motion", ""),
+        })
+
+    safe_limit = max(1, min(500, limit))
+    safe_offset = max(0, offset)
+    return {
+        "total_matched": len(matched),
+        "offset": safe_offset,
+        "limit": safe_limit,
+        "videos": matched[safe_offset:safe_offset + safe_limit],
+    }
+
+
+@mcp.tool()
+def get_video(idx: int) -> dict:
+    """Return full technical specs, review notes, current status, and planned ffmpeg command for one video."""
+    videos, state = _snapshot()
+    v = next((x for x in videos if int(x["idx"]) == idx), None)
+    if not v:
+        raise ValueError(f"Video idx={idx} not found in plan.")
+    ep = effective_preset(v, state)
+    st = item_status(v, state)
+    entry = state["items"].get(str(idx), {})
+    preview_out = config.STAGING_DIR / f"v{idx:03d}.tmp.mp4"
+    cmd_preview = build_ffmpeg_command(v, ep, preview_out) if ep != "SKIP" else []
+    return {
+        **v,
+        "effective_preset": ep,
+        "status": st,
+        "runtime_entry": entry or None,
+        "planned_command": cmd_preview,
+    }
+
+
+@mcp.tool()
+def get_summary() -> dict:
+    """Return aggregated before/after sizes, savings, and remaining hours grouped by preset and folder."""
+    videos, state = _snapshot()
+    by_preset: Dict[str, dict] = {}
+    by_group: Dict[str, dict] = {}
+    for v in videos:
+        ep = effective_preset(v, state)
+        st = item_status(v, state)
+        entry = state["items"].get(str(v["idx"]), {})
+        orig_gb = float(v["orig_mb"]) / 1024.0
+        after_gb = float(entry["actual_mb"]) / 1024.0 if (st == "DONE" and "actual_mb" in entry) else float(v["est_mb"]) / 1024.0
+        hrs = float(v["est_encode_min"]) / 60.0 if st not in ("DONE", "SKIPPED") and ep != "SKIP" else 0.0
+
+        for bucket, key in ((by_preset, ep), (by_group, v["group"])):
+            b = bucket.setdefault(key, {"count": 0, "done": 0, "orig_gb": 0.0, "after_gb": 0.0, "rem_hours": 0.0})
+            b["count"] += 1
+            if st == "DONE":
+                b["done"] += 1
+            b["orig_gb"] += orig_gb
+            b["after_gb"] += after_gb
+            b["rem_hours"] += hrs
+
+    for bucket in (by_preset, by_group):
+        for b in bucket.values():
+            b["orig_gb"] = round(b["orig_gb"], 2)
+            b["after_gb"] = round(b["after_gb"], 2)
+            b["saved_gb"] = round(b["orig_gb"] - b["after_gb"], 2)
+            b["saved_pct"] = round((1.0 - b["after_gb"] / b["orig_gb"]) * 100.0, 1) if b["orig_gb"] else 0.0
+            b["rem_hours"] = round(b["rem_hours"], 2)
+
+    return {"by_preset": by_preset, "by_group": by_group}
+
+
+@mcp.tool()
+def set_video_preset(idx: int, preset: str) -> dict:
+    """Override a video's encoding preset (COPY_VIDEO, WHITEBOARD_FAINT, TALKING_HEAD, ROOM_MIXED, SCREEN_SHARE, SKIP)."""
+    if preset not in VALID_PRESETS:
+        raise ValueError(f"Invalid preset '{preset}'. Must be one of: {VALID_PRESETS}")
+    videos, state = _snapshot()
+    v = next((x for x in videos if int(x["idx"]) == idx), None)
+    if not v:
+        raise ValueError(f"Video idx={idx} not found.")
+    st = item_status(v, state)
+    if st in ("DONE", "ENCODING", "VERIFYING", "REPLACING"):
+        raise ValueError(f"Cannot modify preset while status is '{st}'.")
+
+    k = str(idx)
+    if preset == v["preset"]:
+        state["preset_overrides"].pop(k, None)
+    else:
+        state["preset_overrides"][k] = preset
+    if preset == "SKIP":
+        state["items"].setdefault(k, {})["status"] = "SKIPPED"
+    elif state["items"].get(k, {}).get("status") == "SKIPPED":
+        state["items"][k]["status"] = "PENDING"
+    save_state(state)
+    _log(f"Preset override #{idx:03d} -> {preset}")
+    return {"idx": idx, "preset": preset, "status": item_status(v, state)}
+
+
+@mcp.tool()
+def retry_video(idx: int) -> dict:
+    """Reset a HOLD, FAILED, or SKIPPED video back to PENDING so it can be processed again."""
+    videos, state = _snapshot()
+    v = next((x for x in videos if int(x["idx"]) == idx), None)
+    if not v:
+        raise ValueError(f"Video idx={idx} not found.")
+    st = item_status(v, state)
+    if st in ("DONE", "ENCODING", "VERIFYING", "REPLACING"):
+        raise ValueError(f"Cannot retry while status is '{st}'.")
+
+    k = str(idx)
+    state["items"].setdefault(k, {})["status"] = "PENDING"
+    state["items"][k]["note"] = "Reset via MCP for retry"
+    if state["preset_overrides"].get(k) == "SKIP":
+        state["preset_overrides"].pop(k, None)
+    save_state(state)
+    _log(f"Retry queued for #{idx:03d}")
+    return {"idx": idx, "preset": effective_preset(v, state), "status": "PENDING"}
+
+
+@mcp.tool()
+def start_queue(
+    scope: str = "PHASE2",
+    order: str = "FAST_FIRST",
+    group: Optional[str] = None,
+    indices: Optional[List[int]] = None,
+    keep_backup: bool = False,
+    low_priority: bool = False,
+    prevent_sleep: bool = True,
+) -> dict:
+    """Start processing videos in the background using the 6-gate safety pipeline.
+
+    scope: 'PHASE2' (COPY_VIDEO only), 'ALL_PENDING', 'GROUP' (pass group), or 'SELECTED' (pass indices).
+    order: 'FAST_FIRST', 'SAVINGS_FIRST', or 'INDEX'.
+    keep_backup: if True, moves originals into _backup_originals/ instead of deleting after SHA-256 verification.
+    """
+    global _active_state, _active_videos
+    if scope not in ("PHASE2", "ALL_PENDING", "GROUP", "SELECTED"):
+        raise ValueError(f"Invalid scope '{scope}'.")
+    if order not in ("FAST_FIRST", "SAVINGS_FIRST", "INDEX"):
+        raise ValueError(f"Invalid order '{order}'.")
+    if _engine.is_running:
+        return {"started": False, "reason": "A queue is already running in this MCP session."}
+
+    videos, state = _snapshot()
+    queue = build_queue(videos, state, scope=scope, order=order, group=group, indices=indices)
+    if not queue:
+        return {"started": False, "reason": "No matching pending videos for the requested scope."}
+
+    opts = RunOptions(keep_backup=keep_backup, low_priority=low_priority, prevent_sleep=prevent_sleep)
+    with _lock:
+        _active_state = state
+        _active_videos = videos
+    ok = _engine.start(queue, state, videos, opts)
+    if not ok:
+        return {"started": False, "reason": "Another GUI or MCP run currently holds run.lock."}
+
+    est_gb = round(sum(float(v["est_saved_mb"]) for v in queue) / 1024.0, 2)
+    est_h = round(sum(float(v["est_encode_min"]) for v in queue) / 60.0, 2)
+    return {
+        "started": True,
+        "queued_count": len(queue),
+        "est_saved_gb": est_gb,
+        "est_hours": est_h,
+        "keep_backup": keep_backup,
+    }
+
+
+@mcp.tool()
+def toggle_pause() -> dict:
+    """Instantly suspend or resume the active ffmpeg subprocess (0% CPU while paused)."""
+    if not _engine.is_running:
+        return {"ok": False, "reason": "No active queue running."}
+    paused = _engine.toggle_pause()
+    return {"ok": True, "paused": paused, "queue_state": "PAUSED" if paused else "RUNNING"}
+
+
+@mcp.tool()
+def stop_after_current() -> dict:
+    """Gracefully stop the queue after the currently active file finishes and passes verification."""
+    if not _engine.is_running:
+        return {"ok": False, "reason": "No active queue running."}
+    _engine.request_stop_after_current()
+    return {"ok": True, "queue_state": "STOPPING_AFTER_CURRENT"}
+
+
+@mcp.tool()
+def cancel_current() -> dict:
+    """Immediately cancel the active encode, delete temp files, keep the original untouched, and stop."""
+    if not _engine.is_running:
+        return {"ok": False, "reason": "No active queue running."}
+    _engine.request_cancel_current()
+    return {"ok": True, "queue_state": "CANCELLING"}
+
+
+@mcp.tool()
+def get_logs(limit: int = 40) -> dict:
+    """Return the most recent log lines from this MCP server session."""
+    n = max(1, min(300, limit))
+    with _lock:
+        lines = list(_logs)[-n:]
+    return {"count": len(lines), "lines": lines}
+
+
+@mcp.tool()
+def export_report() -> dict:
+    """Write an up-to-date progress_report.csv and return its file path."""
+    videos, state = _snapshot()
+    out = export_csv(videos, state)
+    return {"report_path": str(out), "total_rows": len(videos)}
+
+
+if __name__ == "__main__":
+    mcp.run(transport="stdio")

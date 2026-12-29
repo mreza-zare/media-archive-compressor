@@ -1,0 +1,822 @@
+"""Safe video archive compression engine with 6-gate verification & OS-level pause/resume."""
+
+import csv
+import ctypes
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable, List, Optional, Tuple
+
+import psutil
+
+import config
+
+FFMPEG = config.FFMPEG
+FFPROBE = config.FFPROBE
+PLAN_DIR = config.PLAN_DIR
+PLAN_JSON = config.PLAN_JSON
+STATE_JSON = config.STATE_JSON
+REPORT_CSV = config.REPORT_CSV
+STAGING_DIR = config.STAGING_DIR
+LOCK_FILE = config.LOCK_FILE
+
+VALID_PRESETS = [
+    "COPY_VIDEO",
+    "WHITEBOARD_FAINT",
+    "TALKING_HEAD",
+    "ROOM_MIXED",
+    "SCREEN_SHARE",
+    "SKIP",
+]
+
+PRESET_PARAMS = {
+    "WHITEBOARD_FAINT": {"fps": 15.0, "crf": 26},
+    "TALKING_HEAD": {"fps": 15.0, "crf": 27},
+    "ROOM_MIXED": {"fps": 10.0, "crf": 28},
+    "SCREEN_SHARE": {"fps": 10.0, "crf": 28},
+}
+
+ES_CONTINUOUS = 0x80000000
+ES_SYSTEM_REQUIRED = 0x00000001
+BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
+CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
+
+
+def set_prevent_sleep(enable: bool) -> None:
+    if sys.platform != "win32":
+        return
+    try:
+        if enable:
+            ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)
+        else:
+            ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS)
+    except Exception:
+        pass
+
+
+def get_drive_free_gb(path_or_drive: str) -> Optional[float]:
+    try:
+        target = str(path_or_drive)
+        if len(target) == 2 and target[1] == ":":
+            target += "\\"
+        p = Path(target)
+        if not p.exists():
+            # Walk up to existing parent mount
+            for parent in p.parents:
+                if parent.exists():
+                    p = parent
+                    break
+        return shutil.disk_usage(str(p)).free / (1024 ** 3)
+    except Exception:
+        return None
+
+
+def sha256_file(path: Path, should_cancel: Optional[Callable[[], bool]] = None) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        while True:
+            if should_cancel and should_cancel():
+                raise InterruptedError("cancelled")
+            chunk = f.read(2 * 1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def probe_media(path: Path) -> Optional[dict]:
+    cmd = [
+        config.FFPROBE, "-v", "error", "-print_format", "json",
+        "-show_format", "-show_streams", str(path),
+    ]
+    kwargs = {"creationflags": CREATE_NO_WINDOW} if sys.platform == "win32" else {}
+    res = subprocess.run(
+        cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+        timeout=30, **kwargs
+    )
+    if res.returncode != 0:
+        return None
+    try:
+        data = json.loads(res.stdout)
+    except Exception:
+        return None
+    fmt = data.get("format", {})
+    v = next(
+        (s for s in data.get("streams", [])
+         if s.get("codec_type") == "video" and s.get("disposition", {}).get("attached_pic", 0) == 0),
+        None,
+    )
+    a = next((s for s in data.get("streams", []) if s.get("codec_type") == "audio"), None)
+    return {
+        "duration": float(fmt.get("duration") or 0.0),
+        "size": path.stat().st_size if path.exists() else 0,
+        "has_video": v is not None,
+        "v_codec": v.get("codec_name", "") if v else "",
+        "width": int(v.get("width") or 0) if v else 0,
+        "height": int(v.get("height") or 0) if v else 0,
+        "has_audio": a is not None,
+        "a_codec": a.get("codec_name", "") if a else "",
+        "a_ch": int(a.get("channels") or 0) if a else 0,
+    }
+
+
+def load_plan(plan_path: Optional[Path] = None) -> List[dict]:
+    path = plan_path or PLAN_JSON
+    data = json.loads(path.read_text(encoding="utf-8"))
+    return data["videos"]
+
+
+def default_state() -> dict:
+    return {
+        "items": {},
+        "preset_overrides": {},
+    }
+
+
+def load_state(state_path: Optional[Path] = None, recover: bool = True) -> dict:
+    path = state_path or STATE_JSON
+    if not path.exists():
+        return default_state()
+    try:
+        st = json.loads(path.read_text(encoding="utf-8"))
+        st.setdefault("items", {})
+        st.setdefault("preset_overrides", {})
+        if recover and not _is_other_run_locked():
+            dirty = False
+            for v in st["items"].values():
+                if v.get("status") in ("ENCODING", "VERIFYING", "REPLACING"):
+                    v["status"] = "PENDING"
+                    v["note"] = "Auto-reset after previous interruption"
+                    dirty = True
+            if dirty:
+                save_state(st, path)
+        return st
+    except Exception:
+        return default_state()
+
+
+def save_state(state: dict, state_path: Optional[Path] = None) -> None:
+    path = state_path or STATE_JSON
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.stem}.{threading.get_ident()}.tmp")
+    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def export_csv(videos: List[dict], state: dict, csv_path: Optional[Path] = None) -> Path:
+    path = csv_path or REPORT_CSV
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fields = [
+        "idx", "group", "name", "preset", "status", "orig_mb", "est_mb",
+        "actual_mb", "saved_mb", "saved_pct", "elapsed_s", "final_path", "note",
+    ]
+    tmp = path.with_name(f"{path.stem}.{threading.get_ident()}.tmp")
+    with tmp.open("w", newline="", encoding="utf-8-sig") as f:
+        w = csv.DictWriter(f, fieldnames=fields)
+        w.writeheader()
+        for v in videos:
+            k = str(v["idx"])
+            it = state["items"].get(k, {})
+            preset = state["preset_overrides"].get(k, v["preset"])
+            w.writerow({
+                "idx": v["idx"],
+                "group": v["group"],
+                "name": v["name"],
+                "preset": preset,
+                "status": it.get("status", "SKIPPED" if preset == "SKIP" else "PENDING"),
+                "orig_mb": v["orig_mb"],
+                "est_mb": v["est_mb"],
+                "actual_mb": it.get("actual_mb", ""),
+                "saved_mb": it.get("saved_mb", ""),
+                "saved_pct": it.get("saved_pct", ""),
+                "elapsed_s": it.get("elapsed_s", ""),
+                "final_path": it.get("final_path", ""),
+                "note": it.get("note", ""),
+            })
+    os.replace(tmp, path)
+    return path
+
+
+def _is_other_run_locked(lock_path: Optional[Path] = None) -> bool:
+    lp = lock_path or LOCK_FILE
+    if not lp.exists():
+        return False
+    try:
+        info = json.loads(lp.read_text(encoding="utf-8"))
+        pid = int(info.get("pid") or 0)
+        if pid <= 0 or pid == os.getpid():
+            return False
+        return psutil.pid_exists(pid)
+    except Exception:
+        return False
+
+
+def _acquire_lock(lock_path: Optional[Path] = None) -> bool:
+    lp = lock_path or LOCK_FILE
+    if _is_other_run_locked(lp):
+        return False
+    lp.parent.mkdir(parents=True, exist_ok=True)
+    tmp = lp.with_name(f"{lp.stem}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps({"pid": os.getpid(), "started_at": time.time()}), encoding="utf-8")
+    os.replace(tmp, lp)
+    return True
+
+
+def _release_lock(lock_path: Optional[Path] = None) -> None:
+    lp = lock_path or LOCK_FILE
+    try:
+        if lp.exists():
+            info = json.loads(lp.read_text(encoding="utf-8"))
+            if int(info.get("pid") or 0) == os.getpid():
+                lp.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
+def effective_preset(video: dict, state: dict) -> str:
+    return state["preset_overrides"].get(str(video["idx"]), video["preset"])
+
+
+def item_status(video: dict, state: dict) -> str:
+    preset = effective_preset(video, state)
+    st = state["items"].get(str(video["idx"]), {}).get("status")
+    if st:
+        return st
+    return "SKIPPED" if preset == "SKIP" else "PENDING"
+
+
+def compute_video_target(video: dict, preset: str) -> Tuple[Optional[float], Optional[int]]:
+    if preset not in PRESET_PARAMS:
+        return None, None
+    spec = PRESET_PARAMS[preset]
+    src_fps = float(video["src_fps"])
+    target_fps = min(spec["fps"], src_fps) if src_fps >= spec["fps"] else src_fps
+    return target_fps, spec["crf"]
+
+
+def compute_audio_action(video: dict) -> str:
+    ch = int(video.get("src_a_ch") or 0)
+    br = float(video.get("src_a_kbps") or 0)
+    codec = str(video.get("src_a_codec") or "").lower()
+    if ch == 0:
+        return "NONE"
+    if (ch == 1 and br <= 98) or (codec in ("opus", "vorbis") and br <= 98):
+        return "COPY"
+    return "AAC_96K_MONO"
+
+
+def build_queue(
+    videos: List[dict],
+    state: dict,
+    scope: str = "PHASE2",
+    order: str = "FAST_FIRST",
+    group: Optional[str] = None,
+    indices: Optional[List[int]] = None,
+) -> List[dict]:
+    """Select and order pending videos according to scope and sort order."""
+    cands: List[dict] = []
+    if scope == "SELECTED":
+        wanted = set(indices or [])
+        for v in videos:
+            if v["idx"] in wanted and item_status(v, state) != "DONE" and effective_preset(v, state) != "SKIP":
+                cands.append(v)
+    else:
+        for v in videos:
+            st = item_status(v, state)
+            p = effective_preset(v, state)
+            if st in ("DONE", "SKIPPED") or p == "SKIP":
+                continue
+            if scope == "PHASE2" and p != "COPY_VIDEO":
+                continue
+            if scope == "GROUP" and group and group != "ALL" and v["group"] != group:
+                continue
+            cands.append(v)
+
+    if order == "FAST_FIRST":
+        cands.sort(key=lambda x: (0 if effective_preset(x, state) == "COPY_VIDEO" else 1, float(x["est_encode_min"])))
+    elif order == "SAVINGS_FIRST":
+        cands.sort(key=lambda x: -float(x["est_saved_mb"]))
+    else:
+        cands.sort(key=lambda x: x["idx"])
+    return cands
+
+
+def build_ffmpeg_command(video: dict, preset: str, out_path: Path) -> List[str]:
+    src = Path(video["path"])
+    cmd = [
+        config.FFMPEG, "-hide_banner", "-loglevel", "error", "-y",
+        "-progress", "pipe:1", "-nostats",
+        "-i", str(src),
+        "-map", "0:v:0", "-map", "0:a:0?",
+        "-map_metadata", "0",
+    ]
+    if preset == "COPY_VIDEO":
+        cmd += ["-c:v", "copy"]
+    else:
+        target_fps, crf = compute_video_target(video, preset)
+        keyint = max(20, int(round(target_fps * 20)))
+        cmd += [
+            "-vf", f"fps={target_fps:g}",
+            "-c:v", "libx265", "-preset", "fast", "-crf", str(crf),
+            "-x265-params", f"aq-mode=2:no-sao=1:keyint={keyint}:log-level=error",
+            "-tag:v", "hvc1",
+        ]
+
+    a_act = compute_audio_action(video)
+    if a_act == "COPY":
+        cmd += ["-c:a", "copy"]
+    elif a_act == "AAC_96K_MONO":
+        cmd += ["-c:a", "aac", "-ac", "1", "-b:a", "96k"]
+
+    cmd += ["-write_tmcd", "0", "-movflags", "+faststart", str(out_path)]
+    return cmd
+
+
+@dataclass
+class RunOptions:
+    keep_backup: bool = False
+    low_priority: bool = False
+    prevent_sleep: bool = True
+
+
+class CompressionEngine:
+    """Runs a queue of videos safely one-by-one with instant OS pause/resume & 6-gate verification."""
+
+    def __init__(
+        self,
+        on_log: Callable[[str], None],
+        on_item_update: Callable[[int, str, dict], None],
+        on_progress: Callable[[int, str, float, float, float, float, float], None],
+        on_queue_state: Callable[[str], None],
+        on_finished: Callable[[dict], None],
+    ):
+        self.on_log = on_log
+        self.on_item_update = on_item_update
+        self.on_progress = on_progress
+        self.on_queue_state = on_queue_state
+        self.on_finished = on_finished
+
+        self._lock = threading.Lock()
+        self._thread: Optional[threading.Thread] = None
+        self._proc: Optional[subprocess.Popen] = None
+        self._ps_proc: Optional[psutil.Process] = None
+        self._paused = False
+        self._stop_after_current = False
+        self._cancel_current = False
+        self._running = False
+        self._pause_event = threading.Event()
+        self._pause_event.set()
+
+    @property
+    def is_running(self) -> bool:
+        return self._running
+
+    @property
+    def is_paused(self) -> bool:
+        return self._paused
+
+    def start(self, queue: List[dict], state: dict, all_videos: List[dict], opts: RunOptions) -> bool:
+        if self._running:
+            return False
+        if not _acquire_lock(LOCK_FILE):
+            self.on_log("⚠ یک پردازش دیگر (GUI یا MCP) هم‌اکنون در حال اجراست.")
+            return False
+        self._paused = False
+        self._stop_after_current = False
+        self._cancel_current = False
+        self._pause_event.set()
+        self._running = True
+        self._thread = threading.Thread(
+            target=self._run_loop, args=(queue, state, all_videos, opts), daemon=True
+        )
+        self._thread.start()
+        return True
+
+    def toggle_pause(self) -> bool:
+        """Instantly suspends/resumes active ffmpeg subprocess via psutil."""
+        with self._lock:
+            if not self._running:
+                return False
+            if not self._paused:
+                self._paused = True
+                self._pause_event.clear()
+                if self._ps_proc is not None:
+                    try:
+                        self._ps_proc.suspend()
+                    except (psutil.NoSuchProcess, psutil.AccessDenied):
+                        pass
+                self.on_queue_state("PAUSED")
+                self.on_log("⏸ پردازش موقتاً متوقف (Suspend) شد — با زدن «ادامه» دقیقاً از همین نقطه ادامه می‌یابد.")
+                return True
+            else:
+                self._paused = False
+                if self._ps_proc is not None:
+                    try:
+                        self._ps_proc.resume()
+                    except (psutil.NoSuchProcess, psutil.AccessDenied):
+                        pass
+                self._pause_event.set()
+                self.on_queue_state("RUNNING")
+                self.on_log("▶ پردازش ادامه یافت.")
+                return False
+
+    def request_stop_after_current(self) -> None:
+        self._stop_after_current = True
+        if self._paused:
+            self.toggle_pause()
+        self.on_queue_state("STOPPING_AFTER_CURRENT")
+        self.on_log("⏹ پس از اتمام و تأیید فایل جاری، صف با ایمنی متوقف می‌شود.")
+
+    def request_cancel_current(self) -> None:
+        self._cancel_current = True
+        self._stop_after_current = True
+        with self._lock:
+            if self._paused:
+                self._paused = False
+                self._pause_event.set()
+            if self._ps_proc is not None:
+                try:
+                    self._ps_proc.resume()
+                except Exception:
+                    pass
+            if self._proc is not None and self._proc.poll() is None:
+                try:
+                    self._proc.terminate()
+                except Exception:
+                    pass
+        self.on_log("✖ دستور لغو فوری فایل جاری صادر شد — فایل اصلی دست‌نخورده می‌ماند.")
+
+    def _run_subprocess_monitored(
+        self,
+        cmd: List[str],
+        idx: int,
+        stage_fa: str,
+        total_dur_s: float,
+        opts: RunOptions,
+        parse_progress: bool,
+    ) -> Tuple[int, str]:
+        kwargs = {}
+        if sys.platform == "win32":
+            cflags = CREATE_NO_WINDOW
+            if opts.low_priority:
+                cflags |= BELOW_NORMAL_PRIORITY_CLASS
+            kwargs["creationflags"] = cflags
+
+        t_start = time.time()
+        paused_accum = 0.0
+        stderr_chunks: List[str] = []
+
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE if parse_progress else subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            **kwargs,
+        )
+        with self._lock:
+            self._proc = proc
+            try:
+                self._ps_proc = psutil.Process(proc.pid)
+            except psutil.NoSuchProcess:
+                self._ps_proc = None
+            if self._paused and self._ps_proc is not None:
+                try:
+                    self._ps_proc.suspend()
+                except Exception:
+                    pass
+
+        def drain_stderr():
+            if proc.stderr:
+                for line in proc.stderr:
+                    if len(stderr_chunks) < 200:
+                        stderr_chunks.append(line)
+
+        t_err = threading.Thread(target=drain_stderr, daemon=True)
+        t_err.start()
+
+        out_time_s = 0.0
+        total_size_b = 0
+        last_emit = 0.0
+
+        try:
+            if parse_progress and proc.stdout:
+                for line in proc.stdout:
+                    if self._cancel_current:
+                        break
+                    if not self._pause_event.is_set():
+                        tp = time.time()
+                        self._pause_event.wait()
+                        paused_accum += time.time() - tp
+                    line = line.strip()
+                    if line.startswith("out_time_us="):
+                        val = line.split("=", 1)[1]
+                        if val.isdigit():
+                            out_time_s = int(val) / 1_000_000.0
+                    elif line.startswith("total_size="):
+                        val = line.split("=", 1)[1]
+                        if val.isdigit():
+                            total_size_b = int(val)
+                    elif line.startswith("progress="):
+                        now = time.time()
+                        if now - last_emit >= 0.35 or line.endswith("end"):
+                            last_emit = now
+                            elapsed = max(0.05, now - t_start - paused_accum)
+                            pct = min(99.9, (out_time_s / total_dur_s * 100.0)) if total_dur_s > 0 else 0.0
+                            spd = out_time_s / elapsed if elapsed > 0 else 0.0
+                            eta = max(0.0, (total_dur_s - out_time_s) / spd) if spd > 0.05 else 0.0
+                            self.on_progress(idx, stage_fa, pct, spd, elapsed, eta, total_size_b / 1048576.0)
+            else:
+                while proc.poll() is None:
+                    if self._cancel_current:
+                        break
+                    if not self._pause_event.is_set():
+                        tp = time.time()
+                        self._pause_event.wait()
+                        paused_accum += time.time() - tp
+                    time.sleep(0.25)
+                    elapsed = max(0.05, time.time() - t_start - paused_accum)
+                    self.on_progress(idx, stage_fa, 0.0, 0.0, elapsed, 0.0, 0.0)
+        finally:
+            if self._cancel_current and proc.poll() is None:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=5)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+            rc = proc.wait()
+            t_err.join(timeout=3)
+            with self._lock:
+                self._proc = None
+                self._ps_proc = None
+
+        return rc, "".join(stderr_chunks)
+
+    def _run_loop(self, queue: List[dict], state: dict, all_videos: List[dict], opts: RunOptions) -> None:
+        if opts.prevent_sleep:
+            set_prevent_sleep(True)
+        self.on_queue_state("RUNNING")
+        STAGING_DIR.mkdir(parents=True, exist_ok=True)
+        summary = {"done": 0, "hold": 0, "failed": 0, "cancelled": False, "freed_mb": 0.0}
+
+        try:
+            for pos, video in enumerate(queue, start=1):
+                if self._stop_after_current or self._cancel_current:
+                    break
+                idx = video["idx"]
+                preset = effective_preset(video, state)
+                src = Path(video["path"])
+                if preset == "SKIP":
+                    continue
+
+                self.on_log(f"[{pos}/{len(queue)}] شروع #{idx:03d} ({preset}) — {video['name']}")
+
+                if not src.exists():
+                    note = "فایل منبع پیدا نشد (احتمالاً درایو متصل نیست یا جابه‌جا شده)"
+                    self._record(state, all_videos, idx, "FAILED", note=note)
+                    summary["failed"] += 1
+                    self.on_log(f"  ✖ خطا: {note}")
+                    continue
+
+                orig_bytes = src.stat().st_size
+                orig_mb = orig_bytes / 1048576.0
+                src_info = probe_media(src)
+                if not src_info or not src_info["has_video"]:
+                    note = "خواندن مشخصات فایل منبع با ffprobe ناموفق بود"
+                    self._record(state, all_videos, idx, "FAILED", note=note)
+                    summary["failed"] += 1
+                    self.on_log(f"  ✖ خطا: {note}")
+                    continue
+
+                need_staging_gb = (orig_mb * 1.15 + 500.0) / 1024.0
+                free_s = get_drive_free_gb(str(STAGING_DIR))
+                if free_s is not None and free_s < need_staging_gb:
+                    note = f"فضای خالی درایو موقت کم است ({free_s:.1f} GB < {need_staging_gb:.1f} GB)"
+                    self._record(state, all_videos, idx, "HOLD", note=note)
+                    summary["hold"] += 1
+                    self.on_log(f"  ⚠ توقف روی #{idx:03d}: {note}")
+                    break
+
+                staged_tmp = STAGING_DIR / f"v{idx:03d}.tmp.mp4"
+                staged_tmp.unlink(missing_ok=True)
+                t_file_start = time.time()
+
+                # GATE 1 & 2: Encode
+                self._record(state, all_videos, idx, "ENCODING", note="در حال انکود...")
+                cmd = build_ffmpeg_command(video, preset, staged_tmp)
+                rc, err = self._run_subprocess_monitored(
+                    cmd, idx, "انکود", src_info["duration"], opts, parse_progress=True
+                )
+                if self._cancel_current:
+                    staged_tmp.unlink(missing_ok=True)
+                    self._record(state, all_videos, idx, "PENDING", note="لغو شد توسط کاربر")
+                    summary["cancelled"] = True
+                    break
+                if rc != 0 or not staged_tmp.exists() or staged_tmp.stat().st_size == 0:
+                    staged_tmp.unlink(missing_ok=True)
+                    note = f"خطای ffmpeg (کد {rc}): {err.strip()[:160]}"
+                    self._record(state, all_videos, idx, "FAILED", note=note)
+                    summary["failed"] += 1
+                    self.on_log(f"  ✖ #{idx:03d} ناموفق: {note}")
+                    continue
+
+                # GATE 3: Size sanity check
+                new_bytes = staged_tmp.stat().st_size
+                new_mb = new_bytes / 1048576.0
+                if new_bytes >= orig_bytes:
+                    staged_tmp.unlink(missing_ok=True)
+                    note = f"حجم جدید کوچک‌تر نشد ({new_mb:.1f} MB ≥ {orig_mb:.1f} MB) — فایل اصلی حفظ شد"
+                    self._record(state, all_videos, idx, "HOLD", actual_mb=round(new_mb, 2), note=note)
+                    summary["hold"] += 1
+                    self.on_log(f"  ⚠ #{idx:03d} HOLD: {note}")
+                    continue
+
+                # GATE 4: Stream & duration check
+                self._record(state, all_videos, idx, "VERIFYING", note="در حال بررسی مشخصات و دیکود کامل...")
+                new_info = probe_media(staged_tmp)
+                if (
+                    not new_info
+                    or not new_info["has_video"]
+                    or new_info["width"] != src_info["width"]
+                    or new_info["height"] != src_info["height"]
+                    or (src_info["has_audio"] and not new_info["has_audio"])
+                ):
+                    staged_tmp.unlink(missing_ok=True)
+                    note = f"عدم تطابق استریم/رزولوشن (قبل {src_info['width']}x{src_info['height']}، بعد {new_info})"
+                    self._record(state, all_videos, idx, "HOLD", note=note)
+                    summary["hold"] += 1
+                    self.on_log(f"  ⚠ #{idx:03d} HOLD: {note}")
+                    continue
+
+                dur_diff = abs(new_info["duration"] - src_info["duration"])
+                if src_info["duration"] > 0 and dur_diff > 2.5:
+                    staged_tmp.unlink(missing_ok=True)
+                    note = f"اختلاف مدت‌زمان بیش از حد مجاز ({dur_diff:.2f}s)"
+                    self._record(state, all_videos, idx, "HOLD", note=note)
+                    summary["hold"] += 1
+                    self.on_log(f"  ⚠ #{idx:03d} HOLD: {note}")
+                    continue
+
+                # GATE 5: Full decode integrity check
+                self.on_log(f"  🔍 #{idx:03d} در حال دیکود کامل جهت اطمینان از سلامت...")
+                dec_cmd = [config.FFMPEG, "-hide_banner", "-v", "error", "-i", str(staged_tmp), "-f", "null", "-"]
+                rc_dec, err_dec = self._run_subprocess_monitored(
+                    dec_cmd, idx, "بررسی سلامت (دیکود کامل)", src_info["duration"], opts, parse_progress=False
+                )
+                if self._cancel_current:
+                    staged_tmp.unlink(missing_ok=True)
+                    self._record(state, all_videos, idx, "PENDING", note="لغو شد در مرحله بررسی")
+                    summary["cancelled"] = True
+                    break
+                if rc_dec != 0 or err_dec.strip():
+                    staged_tmp.unlink(missing_ok=True)
+                    note = f"خطا در دیکود کامل: {err_dec.strip()[:160]}"
+                    self._record(state, all_videos, idx, "HOLD", note=note)
+                    summary["hold"] += 1
+                    self.on_log(f"  ⚠ #{idx:03d} HOLD: {note}")
+                    continue
+
+                # GATE 6: SHA-256 verified atomic replace on target drive
+                self._record(state, all_videos, idx, "REPLACING", note="تطبیق SHA-256 و جایگزینی امن...")
+                self.on_progress(idx, "کپی امن و تطبیق SHA-256", 99.0, 0.0, time.time() - t_file_start, 0.0, new_mb)
+                final_path = src.with_suffix(".mp4")
+                tmp_on_target = final_path.with_name(final_path.stem + ".compressed.tmp.mp4")
+
+                free_t = get_drive_free_gb(str(src.parent))
+                need_t_gb = (new_mb + 200.0) / 1024.0
+                if free_t is not None and free_t < need_t_gb:
+                    staged_tmp.unlink(missing_ok=True)
+                    note = f"فضای خالی درایو مقصد کم است ({free_t:.2f} GB < {need_t_gb:.2f} GB)"
+                    self._record(state, all_videos, idx, "HOLD", note=note)
+                    summary["hold"] += 1
+                    self.on_log(f"  ⚠ #{idx:03d} HOLD: {note}")
+                    continue
+
+                try:
+                    h_src = sha256_file(staged_tmp, lambda: self._cancel_current)
+                    shutil.copyfile(staged_tmp, tmp_on_target)
+                    h_dst = sha256_file(tmp_on_target, lambda: self._cancel_current)
+                    if h_src != h_dst:
+                        tmp_on_target.unlink(missing_ok=True)
+                        raise RuntimeError("عدم تطابق SHA-256 پس از کپی")
+
+                    if opts.keep_backup:
+                        bdir = src.parent / "_backup_originals"
+                        bdir.mkdir(parents=True, exist_ok=True)
+                        bpath = bdir / src.name
+                        if bpath.exists():
+                            bpath = bdir / f"{src.stem}_{int(time.time())}{src.suffix}"
+                        shutil.move(str(src), str(bpath))
+                        os.replace(tmp_on_target, final_path)
+                    else:
+                        if final_path == src:
+                            os.replace(tmp_on_target, final_path)
+                        else:
+                            if final_path.exists():
+                                tmp_on_target.unlink(missing_ok=True)
+                                raise RuntimeError(f"فایل مقصد از قبل وجود دارد: {final_path}")
+                            os.replace(tmp_on_target, final_path)
+                            if not final_path.exists() or final_path.stat().st_size != new_bytes:
+                                raise RuntimeError("خطا در بررسی نهایی پس از تغییر نام")
+                            src.unlink()
+
+                    staged_tmp.unlink(missing_ok=True)
+                except InterruptedError:
+                    tmp_on_target.unlink(missing_ok=True)
+                    staged_tmp.unlink(missing_ok=True)
+                    self._record(state, all_videos, idx, "PENDING", note="لغو شد در مرحله کپی")
+                    summary["cancelled"] = True
+                    break
+                except Exception as e:
+                    tmp_on_target.unlink(missing_ok=True)
+                    staged_tmp.unlink(missing_ok=True)
+                    note = f"خطای جایگزینی: {e}"
+                    self._record(state, all_videos, idx, "FAILED", note=note)
+                    summary["failed"] += 1
+                    self.on_log(f"  ✖ #{idx:03d} ناموفق: {note}")
+                    continue
+
+                saved_mb = orig_mb - new_mb
+                saved_pct = (saved_mb / orig_mb * 100.0) if orig_mb > 0 else 0.0
+                elapsed_s = time.time() - t_file_start
+                note = f"تأیید کامل (diff={new_info['duration']-src_info['duration']:+.2f}s، SHA-256 OK)"
+                if opts.keep_backup:
+                    note += " | نسخه قبلی در _backup_originals"
+                self._record(
+                    state, all_videos, idx, "DONE",
+                    actual_mb=round(new_mb, 2),
+                    saved_mb=round(saved_mb, 2),
+                    saved_pct=round(saved_pct, 1),
+                    elapsed_s=round(elapsed_s, 1),
+                    final_path=str(final_path),
+                    note=note,
+                )
+                summary["done"] += 1
+                summary["freed_mb"] += saved_mb
+                self.on_progress(idx, "تکمیل شد", 100.0, 0.0, elapsed_s, 0.0, new_mb)
+                self.on_log(
+                    f"  ✅ #{idx:03d} کامل: {orig_mb:.1f} → {new_mb:.1f} MB "
+                    f"(-{saved_pct:.1f}% / صرفه‌جویی {saved_mb:.1f} MB در {elapsed_s/60:.1f} دقیقه)"
+                )
+        finally:
+            try:
+                if STAGING_DIR.exists() and not any(STAGING_DIR.iterdir()):
+                    STAGING_DIR.rmdir()
+            except OSError:
+                pass
+            if opts.prevent_sleep:
+                set_prevent_sleep(False)
+            _release_lock(LOCK_FILE)
+            with self._lock:
+                self._running = False
+                self._paused = False
+                self._pause_event.set()
+            self.on_queue_state("IDLE")
+            self.on_finished(summary)
+
+    def _record(
+        self,
+        state: dict,
+        all_videos: List[dict],
+        idx: int,
+        status: str,
+        actual_mb: Optional[float] = None,
+        saved_mb: Optional[float] = None,
+        saved_pct: Optional[float] = None,
+        elapsed_s: Optional[float] = None,
+        final_path: Optional[str] = None,
+        note: str = "",
+    ) -> None:
+        k = str(idx)
+        entry = state["items"].get(k, {})
+        entry["status"] = status
+        entry["note"] = note
+        entry["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+        if actual_mb is not None:
+            entry["actual_mb"] = actual_mb
+        if saved_mb is not None:
+            entry["saved_mb"] = saved_mb
+        if saved_pct is not None:
+            entry["saved_pct"] = saved_pct
+        if elapsed_s is not None:
+            entry["elapsed_s"] = elapsed_s
+        if final_path is not None:
+            entry["final_path"] = final_path
+        state["items"][k] = entry
+        save_state(state, STATE_JSON)
+        try:
+            export_csv(all_videos, state, REPORT_CSV)
+        except Exception:
+            pass
+        self.on_item_update(idx, status, dict(entry))
