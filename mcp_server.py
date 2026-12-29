@@ -387,12 +387,16 @@ def start_queue(
     keep_backup: bool = False,
     low_priority: bool = False,
     prevent_sleep: bool = True,
+    cooldown_work_min: float = 0.0,
+    cooldown_rest_min: float = 0.0,
 ) -> dict:
     """Start processing videos in the background using the 6-gate safety pipeline.
 
     scope: 'PHASE2' (COPY_VIDEO only), 'ALL_PENDING', 'GROUP' (pass group), or 'SELECTED' (pass indices).
     order: 'FAST_FIRST', 'SAVINGS_FIRST', or 'INDEX'.
     keep_backup: if True, moves originals into _backup_originals/ instead of deleting after SHA-256 verification.
+    cooldown_work_min / cooldown_rest_min: optional periodic thermal rest (e.g. 45 / 5 min); 0 disables.
+    Headless multi-audio videos (>1 track) default to Track 1 only.
     """
     global _active_state, _active_videos
     if scope not in ("PHASE2", "ALL_PENDING", "GROUP", "SELECTED"):
@@ -407,7 +411,13 @@ def start_queue(
     if not queue:
         return {"started": False, "reason": "No matching pending videos for the requested scope."}
 
-    opts = RunOptions(keep_backup=keep_backup, low_priority=low_priority, prevent_sleep=prevent_sleep)
+    opts = RunOptions(
+        keep_backup=keep_backup,
+        low_priority=low_priority,
+        prevent_sleep=prevent_sleep,
+        cooldown_work_min=max(0.0, float(cooldown_work_min)),
+        cooldown_rest_min=max(0.0, float(cooldown_rest_min)),
+    )
     with _lock:
         _active_state = state
         _active_videos = videos

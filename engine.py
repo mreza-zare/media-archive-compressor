@@ -608,11 +608,17 @@ def build_ffmpeg_command(
     return cmd
 
 
+DEFAULT_COOLDOWN_WORK_MIN = 45.0
+DEFAULT_COOLDOWN_REST_MIN = 5.0
+
+
 @dataclass
 class RunOptions:
     keep_backup: bool = False
     low_priority: bool = False
     prevent_sleep: bool = True
+    cooldown_work_min: float = 0.0
+    cooldown_rest_min: float = 0.0
 
 
 class CompressionEngine:
@@ -644,6 +650,8 @@ class CompressionEngine:
         self._stop_after_current = False
         self._cancel_current = False
         self._running = False
+        self._in_cooldown = False
+        self._work_since_cool_s = 0.0
         self._pause_event = threading.Event()
         self._pause_event.set()
 
@@ -667,6 +675,8 @@ class CompressionEngine:
         self._paused = False
         self._stop_after_current = False
         self._cancel_current = False
+        self._in_cooldown = False
+        self._work_since_cool_s = 0.0
         self._pause_event.set()
         self._running = True
         self._thread = threading.Thread(
@@ -769,6 +779,69 @@ class CompressionEngine:
                     pass
         self.on_log("✖ دستور لغو فوری فایل جاری صادر شد — فایل اصلی دست‌نخورده می‌ماند.")
 
+    def _run_cooldown(
+        self,
+        idx: int,
+        rest_s: float,
+        work_min: float,
+        opts: RunOptions,
+        pct: float,
+        elapsed: float,
+        cur_mb: float,
+    ) -> float:
+        """Suspend active ffmpeg for periodic cooling while keeping sleep prevention active."""
+        t_cool_start = time.time()
+        with self._lock:
+            self._in_cooldown = True
+            if self._ps_proc is not None and not self._paused:
+                try:
+                    self._ps_proc.suspend()
+                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    pass
+
+        self.on_queue_state("COOLDOWN")
+        self.on_log(
+            f"🧊 استراحت و خنک‌سازی دوره‌ای ({rest_s / 60.0:g} دقیقه پس از {work_min:g} دقیقه کار سنگین)..."
+        )
+        remaining = rest_s
+        last_ui = 0.0
+        last_tick = time.time()
+
+        try:
+            while remaining > 0 and not self._cancel_current and not self._stop_after_current:
+                if opts.prevent_sleep:
+                    set_prevent_sleep(True)
+                if not self._pause_event.is_set():
+                    self._pause_event.wait(timeout=0.25)
+                    last_tick = time.time()
+                    continue
+                time.sleep(0.25)
+                now = time.time()
+                remaining = max(0.0, remaining - (now - last_tick))
+                last_tick = now
+                if now - last_ui >= 0.9 or remaining <= 0:
+                    last_ui = now
+                    m, s = divmod(int(round(remaining)), 60)
+                    self.on_progress(idx, f"استراحت و خنک‌سازی ({m:02d}:{s:02d} مانده)", pct, 0.0, elapsed, 0.0, cur_mb)
+        finally:
+            self._work_since_cool_s = 0.0
+            with self._lock:
+                self._in_cooldown = False
+                if self._ps_proc is not None and not self._paused:
+                    try:
+                        self._ps_proc.resume()
+                    except (psutil.NoSuchProcess, psutil.AccessDenied):
+                        pass
+            if not self._cancel_current:
+                if self._stop_after_current:
+                    self.on_queue_state("STOPPING_AFTER_CURRENT")
+                elif self._paused:
+                    self.on_queue_state("PAUSED")
+                else:
+                    self.on_queue_state("RUNNING")
+                    self.on_log("▶ پایان استراحت و خنک‌سازی — ادامه پردازش.")
+        return time.time() - t_cool_start
+
     def _run_subprocess_monitored(
         self,
         cmd: List[str],
@@ -788,6 +861,8 @@ class CompressionEngine:
         t_start = time.time()
         paused_accum = 0.0
         stderr_chunks: List[str] = []
+        work_limit_s = float(opts.cooldown_work_min) * 60.0 if opts.cooldown_work_min > 0 and opts.cooldown_rest_min > 0 else 0.0
+        rest_limit_s = float(opts.cooldown_rest_min) * 60.0 if work_limit_s > 0 else 0.0
 
         proc = subprocess.Popen(
             cmd,
@@ -822,6 +897,8 @@ class CompressionEngine:
         out_time_s = 0.0
         total_size_b = 0
         last_emit = 0.0
+        last_pct = 0.0
+        last_tick = time.time()
 
         try:
             if parse_progress and proc.stdout:
@@ -832,6 +909,10 @@ class CompressionEngine:
                         tp = time.time()
                         self._pause_event.wait()
                         paused_accum += time.time() - tp
+                        last_tick = time.time()
+                    now = time.time()
+                    self._work_since_cool_s += max(0.0, now - last_tick)
+                    last_tick = now
                     line = line.strip()
                     if line.startswith("out_time_us="):
                         val = line.split("=", 1)[1]
@@ -842,14 +923,24 @@ class CompressionEngine:
                         if val.isdigit():
                             total_size_b = int(val)
                     elif line.startswith("progress="):
-                        now = time.time()
                         if now - last_emit >= 0.35 or line.endswith("end"):
                             last_emit = now
                             elapsed = max(0.05, now - t_start - paused_accum)
-                            pct = min(99.9, (out_time_s / total_dur_s * 100.0)) if total_dur_s > 0 else 0.0
+                            last_pct = min(99.9, (out_time_s / total_dur_s * 100.0)) if total_dur_s > 0 else 0.0
                             spd = out_time_s / elapsed if elapsed > 0 else 0.0
                             eta = max(0.0, (total_dur_s - out_time_s) / spd) if spd > 0.05 else 0.0
-                            self.on_progress(idx, stage_fa, pct, spd, elapsed, eta, total_size_b / 1048576.0)
+                            self.on_progress(idx, stage_fa, last_pct, spd, elapsed, eta, total_size_b / 1048576.0)
+                    if (
+                        work_limit_s > 0
+                        and self._work_since_cool_s >= work_limit_s
+                        and not self._stop_after_current
+                        and not self._cancel_current
+                    ):
+                        elapsed = max(0.05, time.time() - t_start - paused_accum)
+                        paused_accum += self._run_cooldown(
+                            idx, rest_limit_s, opts.cooldown_work_min, opts, last_pct, elapsed, total_size_b / 1048576.0
+                        )
+                        last_tick = time.time()
             else:
                 while proc.poll() is None:
                     if self._cancel_current:
@@ -858,9 +949,23 @@ class CompressionEngine:
                         tp = time.time()
                         self._pause_event.wait()
                         paused_accum += time.time() - tp
+                        last_tick = time.time()
                     time.sleep(0.25)
-                    elapsed = max(0.05, time.time() - t_start - paused_accum)
+                    now = time.time()
+                    self._work_since_cool_s += max(0.0, now - last_tick)
+                    last_tick = now
+                    elapsed = max(0.05, now - t_start - paused_accum)
                     self.on_progress(idx, stage_fa, 0.0, 0.0, elapsed, 0.0, 0.0)
+                    if (
+                        work_limit_s > 0
+                        and self._work_since_cool_s >= work_limit_s
+                        and not self._stop_after_current
+                        and not self._cancel_current
+                    ):
+                        paused_accum += self._run_cooldown(
+                            idx, rest_limit_s, opts.cooldown_work_min, opts, 0.0, elapsed, 0.0
+                        )
+                        last_tick = time.time()
         finally:
             if self._cancel_current and proc.poll() is None:
                 try:

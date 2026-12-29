@@ -707,6 +707,81 @@ class TestEngineAndMcp(unittest.TestCase):
         self.assertEqual(len(after_to["audio_streams"]), 1)
         self.assertIn("پیش‌فرض پس از ۳۰ ثانیه", self.engine.load_state(recover=False)["items"]["21"]["note"])
 
+    def test_periodic_cooldown_suspend_resume_and_cancel(self):
+        import subprocess
+        import time
+
+        ffmpeg_bin = shutil.which(self.config.FFMPEG) or (self.config.FFMPEG if Path(self.config.FFMPEG).exists() else None)
+        if not ffmpeg_bin:
+            return
+
+        # Test 1: real short libx265 encode with tiny cooldown triggers COOLDOWN -> RUNNING -> DONE
+        src = self.tmp / "cool_test.mp4"
+        subprocess.run(
+            [ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-y",
+             "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24:duration=8",
+             "-c:v", "libx264", "-preset", "ultrafast", "-b:v", "1800k", str(src)],
+            check=True,
+        )
+        v = dict(self.videos[1], idx=30, path=str(src), src_fps=24.0, preset="ROOM_MIXED")
+        states = []
+        done = []
+        eng = self.engine.CompressionEngine(
+            on_log=lambda m: None,
+            on_item_update=lambda *a: None,
+            on_progress=lambda *a: None,
+            on_queue_state=states.append,
+            on_finished=done.append,
+        )
+        opts = self.engine.RunOptions(
+            prevent_sleep=False,
+            cooldown_work_min=0.005,   # 0.3s
+            cooldown_rest_min=0.015,   # 0.9s
+        )
+        self.assertTrue(eng.start([v], self.engine.default_state(), [v], opts))
+        t0 = time.time()
+        while eng.is_running and time.time() - t0 < 40:
+            time.sleep(0.1)
+        self.assertIn("COOLDOWN", states)
+        self.assertEqual(done[0]["done"], 1)
+
+        # Test 2: cancel_current() during a long cooldown exits promptly instead of blocking
+        src2 = self.tmp / "cool_cancel.mp4"
+        subprocess.run(
+            [ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-y",
+             "-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24:duration=12",
+             "-c:v", "libx264", "-preset", "ultrafast", "-b:v", "1800k", str(src2)],
+            check=True,
+        )
+        v2 = dict(self.videos[1], idx=31, path=str(src2), src_fps=24.0, preset="ROOM_MIXED")
+        states2 = []
+        done2 = []
+        eng2 = self.engine.CompressionEngine(
+            on_log=lambda m: None,
+            on_item_update=lambda *a: None,
+            on_progress=lambda *a: None,
+            on_queue_state=states2.append,
+            on_finished=done2.append,
+        )
+        opts2 = self.engine.RunOptions(
+            prevent_sleep=False,
+            cooldown_work_min=0.005,  # 0.3s
+            cooldown_rest_min=10.0,   # 10 min (must abort instantly!)
+        )
+        self.assertTrue(eng2.start([v2], self.engine.default_state(), [v2], opts2))
+        t0 = time.time()
+        while "COOLDOWN" not in states2 and time.time() - t0 < 15:
+            time.sleep(0.05)
+        self.assertIn("COOLDOWN", states2)
+        t_cancel = time.time()
+        eng2.request_cancel_current()
+        while eng2.is_running and time.time() - t_cancel < 10:
+            time.sleep(0.05)
+        self.assertFalse(eng2.is_running)
+        self.assertLess(time.time() - t_cancel, 5.0)
+        self.assertTrue(done2[0]["cancelled"])
+        self.assertTrue(src2.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

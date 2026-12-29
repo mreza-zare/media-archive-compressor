@@ -51,6 +51,8 @@ from audio_engine import (
     summarize_audio_state,
 )
 from engine import (
+    DEFAULT_COOLDOWN_REST_MIN,
+    DEFAULT_COOLDOWN_WORK_MIN,
     VALID_PRESETS,
     CompressionEngine,
     RunOptions,
@@ -631,6 +633,38 @@ class MainWindow(QMainWindow):
         opt_row.addWidget(self.cmb_backup)
         opt_row.addStretch(1)
         ctrl_lay.addLayout(opt_row)
+
+        cool_row = QHBoxLayout()
+        cool_row.setSpacing(10)
+        self.chk_cooldown = QCheckBox("استراحت دوره‌ای و خنک‌سازی")
+        self.chk_cooldown.setChecked(True)
+        self.chk_cooldown.setStyleSheet("background: transparent;")
+        self.chk_cooldown.setToolTip(
+            "برای کارهای طولانی (مثل libx265) هر x دقیقه ffmpeg موقتاً معلق (0% CPU) می‌شود تا CPU و هیت‌پایپ خنک شوند.\n"
+            "پیش‌فرض پیشنهادی برای لپ‌تاپ: 45 دقیقه کار / 5 دقیقه استراحت (بهره‌وری 90%).\n"
+            "تنظیم با HWiNFO64: زیر 85°C ← 60/5 یا خاموش | 85–92°C ← 45/5 | بالای 93°C یا Throttling ← 30/5 یا 25/5."
+        )
+        cool_row.addWidget(self.chk_cooldown)
+        lbl_every = QLabel("هر")
+        lbl_every.setStyleSheet("background: transparent; padding: 0 2px;")
+        cool_row.addWidget(lbl_every)
+        self.spn_cool_work = QSpinBox()
+        self.spn_cool_work.setRange(5, 240)
+        self.spn_cool_work.setValue(int(DEFAULT_COOLDOWN_WORK_MIN))
+        self.spn_cool_work.setSuffix(" دقیقه کار سنگین")
+        cool_row.addWidget(self.spn_cool_work)
+        lbl_arrow = QLabel("←")
+        lbl_arrow.setStyleSheet("background: transparent; padding: 0 2px;")
+        cool_row.addWidget(lbl_arrow)
+        self.spn_cool_rest = QSpinBox()
+        self.spn_cool_rest.setRange(1, 60)
+        self.spn_cool_rest.setValue(int(DEFAULT_COOLDOWN_REST_MIN))
+        self.spn_cool_rest.setSuffix(" دقیقه استراحت")
+        cool_row.addWidget(self.spn_cool_rest)
+        self.chk_cooldown.toggled.connect(self.spn_cool_work.setEnabled)
+        self.chk_cooldown.toggled.connect(self.spn_cool_rest.setEnabled)
+        cool_row.addStretch(1)
+        ctrl_lay.addLayout(cool_row)
         root.addWidget(ctrl_frame)
 
         act_frame = QFrame()
@@ -1406,13 +1440,17 @@ class MainWindow(QMainWindow):
         est_g = sum(float(v["est_saved_mb"]) for v in queue) / 1024.0
         backup = bool(self.cmb_backup.currentData())
         mode_txt = "نگهداری نسخه قدیمی در _backup_originals" if backup else "حذف خودکار نسخه قدیمی پس از تأیید کامل و SHA-256"
+        cool_w = float(self.spn_cool_work.value()) if self.chk_cooldown.isChecked() else 0.0
+        cool_r = float(self.spn_cool_rest.value()) if self.chk_cooldown.isChecked() else 0.0
+        cool_txt = f"هر {cool_w:g} دقیقه ← {cool_r:g} دقیقه استراحت" if cool_w > 0 else "غیرفعال"
         ans = QMessageBox.question(
             self,
             "تأیید شروع صف",
             f"تعداد فایل در صف: {len(queue)}\n"
             f"صرفه‌جویی تخمینی: ~{est_g:.2f} GB\n"
             f"زمان تخمینی: ~{est_h:.1f} ساعت\n"
-            f"حالت فایل قدیمی: {mode_txt}\n\n"
+            f"حالت فایل قدیمی: {mode_txt}\n"
+            f"خنک‌سازی دوره‌ای: {cool_txt}\n\n"
             "شروع شود؟",
             QMessageBox.Yes | QMessageBox.No,
             QMessageBox.Yes,
@@ -1423,6 +1461,8 @@ class MainWindow(QMainWindow):
             keep_backup=backup,
             low_priority=self.chk_low_cpu.isChecked(),
             prevent_sleep=self.chk_no_sleep.isChecked(),
+            cooldown_work_min=cool_w,
+            cooldown_rest_min=cool_r,
         )
         if not self.engine.start(queue, self.state, self.videos, opts):
             QMessageBox.warning(self, "قفل اجرا", "یک پردازش دیگر (GUI یا MCP) هم‌اکنون در حال اجراست.")
@@ -1451,6 +1491,7 @@ class MainWindow(QMainWindow):
             "IDLE": "آماده",
             "RUNNING": "در حال پردازش",
             "PAUSED": "مکث موقت",
+            "COOLDOWN": "استراحت و خنک‌سازی",
             "STOPPING_AFTER_CURRENT": "توقف پس از فایل جاری",
         }
         self.lbl_kpi_status.setText(labels.get(code, code))

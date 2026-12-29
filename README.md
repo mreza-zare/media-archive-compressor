@@ -44,7 +44,8 @@ Additional safeguards:
 - **Persistent state (`state.json`)** auto-resets any interrupted `ENCODING` / `VERIFYING` / `REPLACING` entry back to `PENDING` on restart; writes and final swaps retry transient Windows `PermissionError` / `WinError 5/32/33` locks with exponential backoff.
 - **Fault isolation** wraps `probe_media` (`60 s` timeout) and every queue item in `try/except` so a single problematic file logs an error and the remaining queue continues.
 - **Thread-safe live overrides** deep-copy `state` on queue start and guard updates via `_state_lock` (`apply_override` / `reset_pending`), preventing GUI/MCP edits from colliding with the worker.
-- **Windows sleep prevention** (`SetThreadExecutionState` with `uint32` flags `ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_AWAYMODE_REQUIRED`, fallback, and per-item refresh) while a queue is actively running or paused (optional toggle; cannot override a physical lid-close policy set to Sleep in Windows Power Options).
+- **Windows sleep prevention** (`SetThreadExecutionState` with `uint32` flags `ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_AWAYMODE_REQUIRED`, fallback, and per-item refresh) while a queue is actively running, paused, or in cooldown (optional toggle; cannot override a physical lid-close policy set to Sleep in Windows Power Options).
+- **Periodic thermal cooldown** (`cooldown_work_min` / `cooldown_rest_min`, GUI default **`45 min` work / `5 min` rest** — `90%` duty cycle): suspends `ffmpeg` mid-encode or between files via `psutil` (`0%` CPU) so laptops shed heat cleanly while staying responsive to Pause/Stop/Cancel and keeping sleep prevention active.
 
 ---
 
@@ -174,7 +175,7 @@ Example MCP client configuration:
 | `get_summary()` | Aggregated before/after sizes, savings, and remaining hours by preset and group |
 | `set_video_preset(idx, preset)` | Persist a preset override (`COPY_VIDEO`, `WHITEBOARD_FAINT`, `TALKING_HEAD`, `ROOM_MIXED`, `SCREEN_SHARE`, `SKIP`) |
 | `retry_video(idx)` | Reset a `HOLD`, `FAILED`, or `SKIPPED` video back to `PENDING` |
-| `start_queue(scope, order, group, indices, keep_backup, low_priority, prevent_sleep)` | Start background 6-gate compression queue |
+| `start_queue(scope, order, group, indices, keep_backup, low_priority, prevent_sleep, cooldown_work_min, cooldown_rest_min)` | Start background 6-gate compression queue (optional periodic thermal cooldown; headless multi-audio defaults to Track 1) |
 | `toggle_pause()` | Instantly suspend or resume the active `ffmpeg` process |
 | `stop_after_current()` | Stop gracefully after the current file finishes and verifies |
 | `cancel_current()` | Cancel active encode, remove temp files, keep original intact |
@@ -222,7 +223,7 @@ Tests run inside an isolated temporary directory and never modify real media fil
 - **ویدئوهای چند‌ترک صوتی (`> 1` ترک):** در GUI پنجره انتخاب ترک با دکمه پخش نمونه ۲۰ ثانیه‌ای و امکان حذف ترک (با حفظ حداقل ۱ ترک) باز می‌شود؛ تنظیم پیش‌فرض **پردازش ترک ۱ و حذف سایر ترک‌ها** است و اگر تا **۳۰ ثانیه** تصمیمی ثبت نشود (یا در اجرای بدون GUI از طریق MCP)، همین پیش‌فرض به‌صورت خودکار اعمال و صف ادامه می‌یابد.
 - اجرای سرور MCP (با ۲۳ ابزار کامل: ۱۲ ابزار ویدئو + ۷ ابزار صوتی + ۴ ابزار پلن‌ساز و پاک‌سازی): `python mcp_server.py`
 - پیکربندی مسیرها از طریق متغیرهای محیطی (`VAC_PLAN_DIR` و…) یا فایل محلی `config.local.json` انجام می‌شود تا هیچ مسیر یا دیتای شخصی وارد مخزن نشود (پوشه `data/` و فایل‌های وضعیت/گزارش صوتی و ویدئویی نیز در `.gitignore` قرار دارند).
-- اجرای پایدار بدون نیاز به حضور کاربر: تلاش مجدد خودکار (retry) در برابر قفل‌های لحظه‌ای ویندوز، جلوگیری از متوقف‌شدن کل صف روی خطای یک فایل، جلوگیری مقاوم‌سازی‌شده از Sleep (`ES_AWAYMODE_REQUIRED`) در طول کل صف و ایزوله‌سازی امن `state` بین ترد رابط کاربری و ترد پردازش.
+- **اجرای پایدار و محافظت حرارتی بدون حضور کاربر:** تلاش مجدد خودکار (retry) در برابر قفل‌های لحظه‌ای ویندوز، جلوگیری از متوقف‌شدن کل صف روی خطای یک فایل، جلوگیری مقاوم‌سازی‌شده از Sleep (`ES_AWAYMODE_REQUIRED`)، ایزوله‌سازی امن `state` بین ترد رابط کاربری و ترد پردازش، و **استراحت دوره‌ای و خنک‌سازی** قابل تنظیم (پیش‌فرض: هر **۴۵ دقیقه** کار سنگین، **۵ دقیقه** استراحت معلق با `0%` CPU — قابل تنظیم با داده‌های HWiNFO64).
 
 ## Documentation
 
