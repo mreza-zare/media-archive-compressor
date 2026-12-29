@@ -4,12 +4,13 @@ Status: current. Audience: contributors and coding agents modifying this reposit
 
 ## Structure and responsibilities
 
-This repository is a small, light-profile Python application with four runtime modules, one Windows launcher, and one isolated test file:
+This repository is a small, light-profile Python application with five runtime modules, one Windows launcher, and one isolated test file:
 
 - [`config.py`](../config.py) — resolves runtime paths (`PLAN_DIR`, `STAGING_DIR`, `PLAN_JSON`, `STATE_JSON`, `REPORT_CSV`, `LOCK_FILE`) and external binaries (`FFMPEG`, `FFPROBE`) in priority order: environment variables (`VAC_PLAN_DIR`, `VAC_STAGING_DIR`, `VAC_FFMPEG`, `VAC_FFPROBE`) → gitignored `config.local.json` → portable defaults (`./data`, `./staging`, `shutil.which`).
-- [`engine.py`](../engine.py) — owns encoding command construction (`build_ffmpeg_command`, `compute_video_target`, `compute_audio_action`), queue selection/ordering (`build_queue`), persistent JSON/CSV I/O (`load_plan`, `load_state`, `save_state`, `export_csv`), single-instance locking (`_acquire_lock`, `_release_lock`), Windows sleep control (`set_prevent_sleep`), and the background worker (`CompressionEngine`) implementing the 6-gate pipeline and `psutil` suspend/resume.
-- [`main_gui.py`](../main_gui.py) — thin RTL Persian PyQt5 frontend (`MainWindow`) over `engine.py`. Uses a Qt `Bridge(QObject)` with `pyqtSignal`s to marshal background worker callbacks safely onto the GUI thread. Holds no encoding logic of its own.
-- [`mcp_server.py`](../mcp_server.py) — thin `FastMCP("media-archive-compressor")` server over `stdio` exposing 12 tools directly backed by `engine.py`. Stores session logs in a bounded in-memory `deque(maxlen=300)` and never writes to `stdout` outside the MCP protocol.
+- [`engine.py`](../engine.py) — owns video encoding command construction (`build_ffmpeg_command`, `compute_video_target`, `compute_audio_action`), queue selection/ordering (`build_queue`), persistent JSON/CSV I/O (`load_plan`, `load_state`, `save_state`, `export_csv`), single-instance locking (`_acquire_lock`, `_release_lock`), Windows sleep control (`set_prevent_sleep`), and the background worker (`CompressionEngine`) implementing the 6-gate pipeline and `psutil` suspend/resume.
+- [`audio_engine.py`](../audio_engine.py) — owns recursive standalone audio scanning (`scan_audio_folder`, auto-skipping `<= 72 kbps` and video containers), exact approved command construction (`build_audio_command` for `MP3 64k mono 44.1 kHz` with ID3v2.3 metadata and no filters), `audio_state.json` / `audio_report.csv` persistence with crash recovery, and the parallel worker (`AudioCompressionEngine`, `1–8` workers, sharing `run.lock` with video jobs) performing full decode, duration match (`<= 2.5 s`), and SHA-256 atomic replacement.
+- [`main_gui.py`](../main_gui.py) — thin RTL Persian PyQt5 frontend (`MainWindow`) with two tabs (Video and Audio) over `engine.py` and `audio_engine.py`. Uses Qt `Bridge` / `AudioBridge` signals to marshal background worker callbacks safely onto the GUI thread.
+- [`mcp_server.py`](../mcp_server.py) — thin `FastMCP("media-archive-compressor")` server over `stdio` exposing 19 tools (12 video + 7 audio) backed by `engine.py` and `audio_engine.py`. Stores session logs in a bounded in-memory `deque(maxlen=300)` and never writes to `stdout` outside the MCP protocol.
 - [`Start Video Compressor.bat`](../Start%20Video%20Compressor.bat) — Windows launcher preferring `pythonw` (no console window) and falling back to `python`.
 - [`tests/test_mcp_and_engine.py`](../tests/test_mcp_and_engine.py) — `unittest` suite exercising command generation, queue filtering/ordering, and MCP tool behavior inside temporary directories.
 
@@ -51,8 +52,9 @@ There is **no database**, schema, or migration system in this repository, so `do
 
 - `video_plan.json` — read-only input manifest describing each video (`idx`, `group`, `path`, `orig_mb`, source media metadata, `preset`, estimates, and review notes).
 - `state.json` — runtime state containing `items` (per-`idx` status, actual MB, savings, elapsed seconds, `final_path`, `note`, `updated_at`) and `preset_overrides` (per-`idx` preset overrides). Never modifies `video_plan.json`.
-- `progress_report.csv` — UTF-8-SIG spreadsheet regenerated atomically after each state update and via `export_report()`.
-- `run.lock` — JSON `{pid, started_at}` file ensuring mutual exclusion between separate GUI and MCP processes; stale locks whose PID no longer exists (`psutil.pid_exists`) are ignored and overwritten.
+- `progress_report.csv` — UTF-8-SIG video report regenerated atomically after each state update and via `export_report()`.
+- `audio_state.json` and `audio_report.csv` — standalone audio scan/runtime state and UTF-8-SIG report under `PLAN_DIR` (resets interrupted `ENCODING` / `VERIFYING` / `REPLACING` entries to `PENDING` on load when no live process holds `run.lock`).
+- `run.lock` — JSON `{pid, started_at}` file ensuring mutual exclusion across separate GUI/MCP processes and between video and audio batches; stale locks whose PID no longer exists (`psutil.pid_exists`) are ignored and overwritten.
 - `<staging_dir>/v<idx>.tmp.mp4` and `<target_dir>/<stem>.compressed.tmp.mp4` — transient files removed after completion, cancellation, or gate failure. Empty `STAGING_DIR` is removed when the queue exits.
 
 ## Failure and recovery behavior

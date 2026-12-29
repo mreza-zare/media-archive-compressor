@@ -9,6 +9,14 @@ from typing import Any, Dict, List, Optional
 from mcp.server.fastmcp import FastMCP
 
 import config
+from audio_engine import (
+    AudioCompressionEngine,
+    AudioRunOptions,
+    export_audio_csv,
+    load_audio_state,
+    scan_audio_folder,
+    summarize_audio_state,
+)
 from engine import (
     VALID_PRESETS,
     CompressionEngine,
@@ -97,6 +105,47 @@ _engine = CompressionEngine(
     on_queue_state=_on_queue_state,
     on_finished=_on_finished,
 )
+
+_audio_queue_state = "IDLE"
+_audio_active_state: Optional[dict] = None
+_audio_last_summary: Optional[Dict[str, Any]] = None
+
+
+def _on_audio_item_update(key: str, entry: dict) -> None:
+    with _lock:
+        if _audio_active_state is not None:
+            _audio_active_state["items"][key] = entry
+
+
+def _on_audio_queue_state(code: str) -> None:
+    global _audio_queue_state
+    with _lock:
+        _audio_queue_state = code
+
+
+def _on_audio_finished(summary: dict) -> None:
+    global _audio_last_summary
+    with _lock:
+        _audio_last_summary = dict(summary)
+    _log(
+        f"Audio batch finished — done={summary['done']}, hold={summary['hold']}, "
+        f"failed={summary['failed']}, freed_mb={summary['freed_mb']:.1f}"
+    )
+
+
+_audio_engine = AudioCompressionEngine(
+    on_log=_log,
+    on_item_update=_on_audio_item_update,
+    on_queue_state=_on_audio_queue_state,
+    on_finished=_on_audio_finished,
+)
+
+
+def _audio_snapshot() -> dict:
+    with _lock:
+        if _audio_engine.is_running and _audio_active_state is not None:
+            return _audio_active_state
+    return load_audio_state()
 
 
 def _snapshot() -> tuple[List[dict], dict]:
@@ -402,6 +451,115 @@ def export_report() -> dict:
     videos, state = _snapshot()
     out = export_csv(videos, state)
     return {"report_path": str(out), "total_rows": len(videos)}
+
+
+@mcp.tool()
+def scan_audio(root_dir: str) -> dict:
+    """Recursively scan root_dir for standalone audio-only files (skips <= 72 kbps and video files)."""
+    if _audio_engine.is_running:
+        return {"ok": False, "reason": "Audio batch is currently running."}
+    existing = load_audio_state()
+    state = scan_audio_folder(Path(root_dir), existing_state=existing)
+    summary = summarize_audio_state(state)
+    _log(f"Audio scan complete: {summary['total_files']} files in {summary['root_dir']}")
+    return {"ok": True, **summary}
+
+
+@mcp.tool()
+def get_audio_status() -> dict:
+    """Return audio queue state, counts, savings, and last run summary."""
+    state = _audio_snapshot()
+    with _lock:
+        q_state = _audio_queue_state
+        last_sum = dict(_audio_last_summary) if _audio_last_summary else None
+    return {
+        "queue_state": q_state,
+        **summarize_audio_state(state),
+        "last_run_summary": last_sum,
+    }
+
+
+@mcp.tool()
+def list_audio_files(
+    status: Optional[str] = None,
+    limit: int = 50,
+    offset: int = 0,
+) -> dict:
+    """List scanned audio-only files with codec, channels, bitrate, status, and savings."""
+    state = _audio_snapshot()
+    items = sorted(state.get("items", {}).values(), key=lambda x: x.get("rel", ""))
+    if status:
+        items = [it for it in items if it.get("status") == status]
+    safe_limit = max(1, min(500, limit))
+    safe_offset = max(0, offset)
+    return {
+        "total_matched": len(items),
+        "offset": safe_offset,
+        "limit": safe_limit,
+        "files": items[safe_offset:safe_offset + safe_limit],
+    }
+
+
+@mcp.tool()
+def start_audio_batch(
+    workers: int = 4,
+    keep_backup: bool = False,
+    low_priority: bool = False,
+    prevent_sleep: bool = True,
+) -> dict:
+    """Start parallel MP3 64k mono 44.1 kHz compression (full decode + duration + SHA-256 verified)."""
+    global _audio_active_state
+    if _audio_engine.is_running:
+        return {"started": False, "reason": "Audio batch is already running in this MCP session."}
+    state = _audio_snapshot()
+    pending = [it for it in state.get("items", {}).values() if it.get("status") == "PENDING"]
+    if not pending:
+        return {"started": False, "reason": "No pending audio files. Run scan_audio first."}
+    opts = AudioRunOptions(
+        workers=max(1, min(8, int(workers))),
+        keep_backup=keep_backup,
+        low_priority=low_priority,
+        prevent_sleep=prevent_sleep,
+    )
+    with _lock:
+        _audio_active_state = state
+    ok = _audio_engine.start(state, opts)
+    if not ok:
+        return {"started": False, "reason": "Another video or audio job currently holds run.lock."}
+    est_saved_gb = round(sum(float(it.get("est_saved_mb") or 0.0) for it in pending) / 1024.0, 2)
+    return {
+        "started": True,
+        "queued_count": len(pending),
+        "workers": opts.workers,
+        "est_saved_gb": est_saved_gb,
+        "keep_backup": keep_backup,
+    }
+
+
+@mcp.tool()
+def toggle_audio_pause() -> dict:
+    """Instantly suspend or resume all active audio ffmpeg workers."""
+    if not _audio_engine.is_running:
+        return {"ok": False, "reason": "No active audio batch running."}
+    paused = _audio_engine.toggle_pause()
+    return {"ok": True, "paused": paused, "queue_state": "PAUSED" if paused else "RUNNING"}
+
+
+@mcp.tool()
+def stop_audio_batch() -> dict:
+    """Gracefully stop launching new audio files (in-flight files finish and verify safely)."""
+    if not _audio_engine.is_running:
+        return {"ok": False, "reason": "No active audio batch running."}
+    _audio_engine.request_stop()
+    return {"ok": True, "queue_state": "STOPPING_AFTER_CURRENT"}
+
+
+@mcp.tool()
+def export_audio_report() -> dict:
+    """Write an up-to-date audio_report.csv and return its file path."""
+    state = _audio_snapshot()
+    out = export_audio_csv(state)
+    return {"report_path": str(out), "total_rows": len(state.get("items", {}))}
 
 
 if __name__ == "__main__":

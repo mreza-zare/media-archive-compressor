@@ -12,5 +12,5 @@ Audience: users, contributors, and coding agents. Use this index to choose the s
 Notes:
 - **No `docs/database.md`:** this repository neither owns nor manages a database, schema, or migrations (it persists state in local JSON/CSV files; see [architecture.md](architecture.md#persistence-and-state)).
 - **No `AGENTS.md` yet:** root agent instructions are not currently present; if added later, link it from this index.
-- **No separate module docs:** the codebase consists of four small Python modules (`config.py`, `engine.py`, `main_gui.py`, `mcp_server.py`); technical detail lives directly in [architecture.md](architecture.md) and the source files.
-- **Runtime and private data:** `config.local.json`, `video_plan.*`, `state.json`, `progress_report.csv`, `run.lock`, `thumbs/`, `clips/`, `staging/`, `_backup_originals/`, and all media files are gitignored and excluded from this repository.
+- **No separate module docs:** the codebase consists of five small Python modules (`config.py`, `engine.py`, `audio_engine.py`, `main_gui.py`, `mcp_server.py`); technical detail lives directly in [architecture.md](architecture.md) and the source files.
+- **Runtime and private data:** `config.local.json`, `video_plan.*`, `state.json`, `audio_state.json`, `progress_report.csv`, `audio_report.csv`, `run.lock`, `thumbs/`, `clips/`, `staging/`, `_backup_originals/`, and all media files are gitignored and excluded from this repository.

@@ -21,14 +21,16 @@ Bulk re-encoding educational archives with naive presets commonly causes three f
 
 **In scope (implemented):**
 - Executing, monitoring, pausing, resuming, stopping, and overriding a pre-built per-video compression plan (`video_plan.json`).
-- Native RTL Persian desktop GUI (`main_gui.py` + `Start Video Compressor.bat`).
-- `stdio` MCP server (`mcp_server.py`) with 12 tools mirroring the GUI's inspection, override, and queue-control actions.
-- Safe 6-gate verification and atomic replacement (or backup retention) in `engine.py`.
+- Scanning standalone audio-only folders recursively (`ffprobe`, auto-skipping `<= 72 kbps` and any file with a video stream) and parallel batch compression to `MP3 64 kbps mono 44.1 kHz` with metadata preserved (no audio filters/denoising).
+- Native RTL Persian desktop GUI (`main_gui.py` + `Start Video Compressor.bat`) with separate Video and Audio tabs.
+- `stdio` MCP server (`mcp_server.py`) with 19 tools (12 video + 7 audio) mirroring the GUI's inspection, scanning, override, and queue-control actions.
+- Safe 6-gate verification and atomic replacement (or backup retention) in `engine.py` and `audio_engine.py`.
 
 **Out of scope (not implemented in this repository):**
 - Generating `video_plan.json`, extracting contact sheets/preview clips, or automated visual classification of raw folders.
-- Audio-only batch processing (e.g. standalone `.mp3`/`.aac` archives) or neural denoising/normalization.
-- Hardware GPU encoding (`NVENC`), multi-file parallel encoding, remote servers, or cloud storage integration.
+- Following Windows `.lnk` shortcuts during folder scans.
+- Audio denoising, EQ, loudness normalization, or alternative audio codecs/bitrates.
+- Hardware GPU encoding (`NVENC`), multi-file parallel video encoding, remote servers, or cloud storage integration.
 
 ## Current capabilities and workflows
 
@@ -43,11 +45,18 @@ Bulk re-encoding educational archives with naive presets commonly causes three f
 8. Optional runtime toggles: low CPU priority (`BELOW_NORMAL_PRIORITY_CLASS` on Windows), Windows sleep prevention while running, and original handling (delete after SHA-256 verification vs move to `_backup_originals/`).
 9. Exports `progress_report.csv` automatically on status changes and on demand.
 
+### Standalone Audio workflow
+1. Pick a root folder and scan recursively (excludes `_backup_originals`, `_test_comparison`, and `_profile_samples`, and skips any container containing a video stream).
+2. `ffprobe` inspects codec, channels, sample rate, duration, and bitrate; files already `<= 72 kbps` are marked `SKIPPED_ALREADY_LOW` and left untouched.
+3. All `PENDING` files encode in parallel (`1–8` workers, default `4`) to **`MP3 64 kbps mono 44.1 kHz`** (`libmp3lame`, `-vn`, `-map_metadata 0`, `-id3v2_version 3`, no filters).
+4. Each file passes staging disk check, size reduction check, stream check (`mp3`, `1ch`, `44100 Hz`), full decode with no hard errors, decoded duration match (`<= 2.5 s`), and **SHA-256** verified atomic replacement (converting non-`.mp3` extensions such as `.aac` to `.mp3` before unlinking the original, or moving originals to `_backup_originals/` in backup mode).
+5. Supports instant pause/resume, graceful stop after in-flight files complete, persistent `audio_state.json`, and `audio_report.csv` export.
+
 ### MCP workflow
 MCP clients connect to `mcp_server.py` over `stdio` and can:
-- Read live state and analytics (`get_status`, `list_videos`, `get_video`, `get_summary`, `get_logs`, `export_report`).
-- Adjust unfinished items (`set_video_preset`, `retry_video`).
-- Control processing (`start_queue`, `toggle_pause`, `stop_after_current`, `cancel_current`).
+- Read live video/audio state and analytics (`get_status`, `list_videos`, `get_video`, `get_summary`, `get_logs`, `export_report`, `get_audio_status`, `list_audio_files`, `export_audio_report`).
+- Scan standalone audio folders and adjust unfinished video items (`scan_audio`, `set_video_preset`, `retry_video`).
+- Control video and audio queues (`start_queue`, `toggle_pause`, `stop_after_current`, `cancel_current`, `start_audio_batch`, `toggle_audio_pause`, `stop_audio_batch`).
 
 ## Observable rules and constraints
 
@@ -78,7 +87,7 @@ MCP clients connect to `mcp_server.py` over `stdio` and can:
 - GUI labels, tooltips, and engine log messages are currently Persian-only (RTL); MCP tool descriptions and return keys are English.
 - Remaining-time estimates in KPI cards and `get_status`/`get_summary` come from static `est_encode_min` values stored in `video_plan.json`, not dynamically extrapolated from live runs.
 - `get_logs()` returns only the in-memory ring buffer (up to 300 lines) of the current MCP server process, not historical GUI logs.
-- Test coverage (`tests/test_mcp_and_engine.py`) currently covers command building, queue selection/ordering, and MCP read/override/retry/export/idle-control flows in isolation; it does not run automated end-to-end `ffmpeg` encoding or GUI widget tests.
+- Test coverage (`tests/test_mcp_and_engine.py`) covers video command building, queue selection/ordering, audio command generation, isolated real `ffmpeg` audio scan/skip/batch compression (when `ffmpeg` is available), and MCP tool flows; it does not run automated video `ffmpeg` encoding or GUI widget tests.
 
 ## Future work
 

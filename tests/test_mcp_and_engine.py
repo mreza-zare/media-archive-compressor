@@ -206,6 +206,85 @@ class TestEngineAndMcp(unittest.TestCase):
         self.assertFalse(self.mcp_server.toggle_pause()["ok"])
         self.assertFalse(self.mcp_server.stop_after_current()["ok"])
         self.assertFalse(self.mcp_server.cancel_current()["ok"])
+        self.assertFalse(self.mcp_server.toggle_audio_pause()["ok"])
+        self.assertFalse(self.mcp_server.stop_audio_batch()["ok"])
+
+    def test_audio_command_scan_batch_and_mcp(self):
+        import subprocess
+        import time
+        import audio_engine
+
+        # Check exact approved MP3 64k mono command (no denoise/EQ/filters)
+        cmd = audio_engine.build_audio_command(Path("in.aac"), Path("out.mp3"))
+        self.assertIn("libmp3lame", cmd)
+        self.assertIn("64k", cmd)
+        self.assertIn("44100", cmd)
+        self.assertIn("1", cmd)
+        self.assertIn("3", cmd)
+        self.assertIn("-vn", cmd)
+        self.assertNotIn("-af", cmd)
+
+        # Skip real ffmpeg integration if ffmpeg is unavailable
+        ffmpeg_bin = shutil.which(self.config.FFMPEG) or (self.config.FFMPEG if Path(self.config.FFMPEG).exists() else None)
+        if not ffmpeg_bin:
+            return
+
+        aroot = self.tmp / "audio_src"
+        aroot.mkdir()
+        hi_mp3 = aroot / "high_192k.mp3"
+        lo_mp3 = aroot / "low_48k.mp3"
+        vid_mp4 = aroot / "ignore_video.mp4"
+
+        subprocess.run(
+            [ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-y",
+             "-f", "lavfi", "-i", "sine=frequency=440:duration=3",
+             "-ac", "2", "-ar", "44100", "-c:a", "libmp3lame", "-b:a", "192k",
+             "-metadata", "artist=TestArtist", str(hi_mp3)],
+            check=True,
+        )
+        subprocess.run(
+            [ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-y",
+             "-f", "lavfi", "-i", "sine=frequency=440:duration=3",
+             "-ac", "1", "-ar", "32000", "-c:a", "libmp3lame", "-b:a", "48k",
+             str(lo_mp3)],
+            check=True,
+        )
+        subprocess.run(
+            [ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-y",
+             "-f", "lavfi", "-i", "color=c=black:s=160x120:d=1",
+             "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+             "-c:v", "libx264", "-c:a", "aac", "-shortest", str(vid_mp4)],
+            check=True,
+        )
+
+        # Scan via MCP tool: must skip <=72k and ignore video
+        scan_res = self.mcp_server.scan_audio(str(aroot))
+        self.assertTrue(scan_res["ok"])
+        self.assertEqual(scan_res["total_files"], 2)
+        self.assertEqual(scan_res["counts"]["PENDING"], 1)
+        self.assertEqual(scan_res["counts"]["SKIPPED_ALREADY_LOW"], 1)
+
+        ast = self.mcp_server.get_audio_status()
+        self.assertEqual(ast["queue_state"], "IDLE")
+        lst = self.mcp_server.list_audio_files(status="PENDING")
+        self.assertEqual(lst["total_matched"], 1)
+        self.assertEqual(lst["files"][0]["rel"], "high_192k.mp3")
+
+        # Run real batch with backup enabled
+        started = self.mcp_server.start_audio_batch(workers=2, keep_backup=True, prevent_sleep=False)
+        self.assertTrue(started["started"])
+        t0 = time.time()
+        while self.mcp_server._audio_engine.is_running and time.time() - t0 < 60:
+            time.sleep(0.2)
+
+        after = self.mcp_server.get_audio_status()
+        self.assertEqual(after["counts"].get("DONE"), 1)
+        self.assertEqual(after["counts"].get("SKIPPED_ALREADY_LOW"), 1)
+        self.assertTrue((aroot / "_backup_originals" / "high_192k.mp3").exists())
+
+        rep = self.mcp_server.export_audio_report()
+        self.assertTrue(Path(rep["report_path"]).exists())
+        self.assertEqual(rep["total_rows"], 2)
 
 
 if __name__ == "__main__":

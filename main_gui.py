@@ -13,16 +13,20 @@ from PyQt5.QtWidgets import (
     QApplication,
     QCheckBox,
     QComboBox,
+    QFileDialog,
     QFrame,
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QLineEdit,
     QMainWindow,
     QMenu,
     QMessageBox,
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
+    QSpinBox,
+    QTabWidget,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -33,7 +37,17 @@ APP_DIR = Path(__file__).resolve().parent
 if str(APP_DIR) not in sys.path:
     sys.path.insert(0, str(APP_DIR))
 
+import threading
 import config
+from audio_engine import (
+    AudioCompressionEngine,
+    AudioRunOptions,
+    audio_report_path,
+    export_audio_csv,
+    load_audio_state,
+    scan_audio_folder,
+    summarize_audio_state,
+)
 from engine import (
     VALID_PRESETS,
     CompressionEngine,
@@ -57,6 +71,7 @@ STATUS_FA = {
     "HOLD": "نیاز به بررسی",
     "FAILED": "خطا",
     "SKIPPED": "رد‌شده",
+    "SKIPPED_ALREADY_LOW": "از قبل کم‌حجم (≤72k)",
 }
 
 STATUS_COLOR = {
@@ -68,6 +83,7 @@ STATUS_COLOR = {
     "HOLD": "#d97706",
     "FAILED": "#dc2626",
     "SKIPPED": "#475569",
+    "SKIPPED_ALREADY_LOW": "#0d9488",
 }
 
 PRESET_COLOR = {
@@ -137,6 +153,18 @@ QPlainTextEdit {
     font-family: Consolas, "Courier New", monospace; font-size: 8.5pt;
 }
 QCheckBox { spacing: 6px; }
+QLineEdit, QSpinBox {
+    background-color: #0f172a; color: #f8fafc;
+    border: 1px solid #475569; border-radius: 6px; padding: 5px 8px;
+}
+QTabWidget::pane { border: 0; }
+QTabBar::tab {
+    background-color: #1e293b; color: #cbd5e1;
+    border: 1px solid #334155; border-bottom: 0;
+    border-top-left-radius: 8px; border-top-right-radius: 8px;
+    padding: 8px 18px; margin-left: 4px; font-weight: 700;
+}
+QTabBar::tab:selected { background-color: #2563eb; color: #ffffff; border-color: #2563eb; }
 """
 
 
@@ -162,6 +190,16 @@ class Bridge(QObject):
     progress = pyqtSignal(int, str, float, float, float, float, float)
     queue_state = pyqtSignal(str)
     finished = pyqtSignal(dict)
+
+
+class AudioBridge(QObject):
+    log = pyqtSignal(str)
+    item_update = pyqtSignal(str, dict)
+    queue_state = pyqtSignal(str)
+    finished = pyqtSignal(dict)
+    scan_progress = pyqtSignal(int, int, str)
+    scan_done = pyqtSignal(dict)
+    scan_error = pyqtSignal(str)
 
 
 class MainWindow(QMainWindow):
@@ -193,10 +231,29 @@ class MainWindow(QMainWindow):
             on_finished=self.bridge.finished.emit,
         )
 
+        self.audio_state: dict = load_audio_state()
+        self.audio_row_by_key: Dict[str, int] = {}
+        self.audio_bridge = AudioBridge()
+        self.audio_bridge.log.connect(self._audio_log)
+        self.audio_bridge.item_update.connect(self._audio_on_item_update)
+        self.audio_bridge.queue_state.connect(self._audio_on_queue_state)
+        self.audio_bridge.finished.connect(self._audio_on_finished)
+        self.audio_bridge.scan_progress.connect(self._audio_on_scan_progress)
+        self.audio_bridge.scan_done.connect(self._audio_on_scan_done)
+        self.audio_bridge.scan_error.connect(self._audio_on_scan_error)
+        self.audio_engine = AudioCompressionEngine(
+            on_log=self.audio_bridge.log.emit,
+            on_item_update=self.audio_bridge.item_update.emit,
+            on_queue_state=self.audio_bridge.queue_state.emit,
+            on_finished=self.audio_bridge.finished.emit,
+        )
+
         self._build_ui()
         self._populate_table()
         self._refresh_kpis()
         self._refresh_drives()
+        self._audio_populate_table()
+        self._audio_refresh_kpis()
 
         self.drive_timer = QTimer(self)
         self.drive_timer.timeout.connect(self._refresh_drives)
@@ -222,9 +279,11 @@ class MainWindow(QMainWindow):
         return f, lbl_v
 
     def _build_ui(self):
-        central = QWidget()
-        self.setCentralWidget(central)
-        root = QVBoxLayout(central)
+        tabs = QTabWidget()
+        self.setCentralWidget(tabs)
+        video_tab = QWidget()
+        tabs.addTab(video_tab, "فشرده‌سازی ویدئوها")
+        root = QVBoxLayout(video_tab)
         root.setContentsMargins(14, 12, 14, 12)
         root.setSpacing(10)
 
@@ -400,6 +459,294 @@ class MainWindow(QMainWindow):
         self.log_box.setReadOnly(True)
         self.log_box.setMaximumHeight(135)
         root.addWidget(self.log_box)
+
+        audio_tab = QWidget()
+        tabs.addTab(audio_tab, "فشرده‌سازی صوتی (MP3 64k Mono)")
+        self._build_audio_tab(audio_tab)
+
+    def _build_audio_tab(self, parent: QWidget):
+        lay = QVBoxLayout(parent)
+        lay.setContentsMargins(14, 12, 14, 12)
+        lay.setSpacing(10)
+
+        scan_frame = QFrame()
+        scan_frame.setObjectName("card")
+        srow = QHBoxLayout(scan_frame)
+        srow.setContentsMargins(12, 10, 12, 10)
+        srow.setSpacing(8)
+        srow.addWidget(QLabel("پوشه فایل‌های صوتی:"))
+        self.txt_audio_root = QLineEdit(self.audio_state.get("root_dir", ""))
+        self.txt_audio_root.setPlaceholderText("مسیر پوشه را انتخاب کنید...")
+        btn_browse = QPushButton("انتخاب پوشه...")
+        btn_browse.clicked.connect(self._audio_browse)
+        self.btn_audio_scan = QPushButton("🔍 اسکن و شناسایی فایل‌های صوتی")
+        self.btn_audio_scan.clicked.connect(self._audio_start_scan)
+        srow.addWidget(self.txt_audio_root, 1)
+        srow.addWidget(btn_browse)
+        srow.addWidget(self.btn_audio_scan)
+        lay.addWidget(scan_frame)
+
+        akpi = QHBoxLayout()
+        akpi.setSpacing(10)
+        ac1, self.lbl_akpi_done = self._make_kpi("پیشرفت صوتی", "0 / 0")
+        ac2, self.lbl_akpi_skip = self._make_kpi("رد‌شده (≤72 kbps)", "0")
+        ac3, self.lbl_akpi_saved = self._make_kpi("صرفه‌جویی واقعی / تخمینی", "0.00 GB")
+        ac4, self.lbl_akpi_status = self._make_kpi("وضعیت صف صوتی", "آماده")
+        for c in (ac1, ac2, ac3, ac4):
+            akpi.addWidget(c, 1)
+        lay.addLayout(akpi)
+
+        self.audio_bar = QProgressBar()
+        self.audio_bar.setObjectName("totalBar")
+        self.audio_bar.setFormat("%p% تکمیل‌شده")
+        lay.addWidget(self.audio_bar)
+
+        actrl = QFrame()
+        actrl.setObjectName("card")
+        arow = QHBoxLayout(actrl)
+        arow.setContentsMargins(12, 10, 12, 10)
+        arow.setSpacing(8)
+        self.btn_audio_start = QPushButton("▶ شروع فشرده‌سازی (MP3 64k Mono)")
+        self.btn_audio_start.setObjectName("btnStart")
+        self.btn_audio_start.clicked.connect(self._audio_start)
+        self.btn_audio_pause = QPushButton("⏸ مکث فوری")
+        self.btn_audio_pause.setObjectName("btnPause")
+        self.btn_audio_pause.setEnabled(False)
+        self.btn_audio_pause.clicked.connect(self._audio_pause)
+        self.btn_audio_stop = QPushButton("⏹ توقف پس از فایل‌های جاری")
+        self.btn_audio_stop.setObjectName("btnStop")
+        self.btn_audio_stop.setEnabled(False)
+        self.btn_audio_stop.clicked.connect(self._audio_stop)
+        arow.addWidget(self.btn_audio_start)
+        arow.addWidget(self.btn_audio_pause)
+        arow.addWidget(self.btn_audio_stop)
+        arow.addStretch(1)
+        arow.addWidget(QLabel("تعداد موازی:"))
+        self.spn_audio_workers = QSpinBox()
+        self.spn_audio_workers.setRange(1, 8)
+        self.spn_audio_workers.setValue(4)
+        arow.addWidget(self.spn_audio_workers)
+        self.cmb_audio_backup = QComboBox()
+        self.cmb_audio_backup.addItem("حذف پس از تأیید و SHA-256", False)
+        self.cmb_audio_backup.addItem("نگهداری در _backup_originals", True)
+        arow.addWidget(self.cmb_audio_backup)
+        self.chk_audio_no_sleep = QCheckBox("جلوگیری از Sleep")
+        self.chk_audio_no_sleep.setChecked(True)
+        arow.addWidget(self.chk_audio_no_sleep)
+        lay.addWidget(actrl)
+
+        self.audio_table = QTableWidget(0, 7)
+        self.audio_table.setHorizontalHeaderLabels([
+            "مسیر فایل", "وضعیت", "کدک / کانال / بیت‌ریت",
+            "قبل (MB)", "تخمین / واقعی (MB)", "صرفه‌جویی", "یادداشت"
+        ])
+        self.audio_table.setAlternatingRowColors(True)
+        self.audio_table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.audio_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.audio_table.verticalHeader().setVisible(False)
+        self.audio_table.verticalHeader().setDefaultSectionSize(30)
+        ahh = self.audio_table.horizontalHeader()
+        ahh.setSectionResizeMode(0, QHeaderView.Stretch)
+        for col in (1, 2, 3, 4, 5):
+            ahh.setSectionResizeMode(col, QHeaderView.ResizeToContents)
+        ahh.setSectionResizeMode(6, QHeaderView.Interactive)
+        self.audio_table.setColumnWidth(6, 260)
+        lay.addWidget(self.audio_table, 1)
+
+        autil = QHBoxLayout()
+        btn_audio_csv = QPushButton("باز کردن گزارش CSV صوتی")
+        btn_audio_csv.clicked.connect(self._audio_open_csv)
+        autil.addStretch(1)
+        autil.addWidget(btn_audio_csv)
+        lay.addLayout(autil)
+
+        self.audio_log_box = QPlainTextEdit()
+        self.audio_log_box.setReadOnly(True)
+        self.audio_log_box.setMaximumHeight(120)
+        lay.addWidget(self.audio_log_box)
+
+    def _audio_log(self, text: str):
+        self.audio_log_box.appendPlainText(f"[{time.strftime('%H:%M:%S')}] {text}")
+
+    def _audio_browse(self):
+        d = QFileDialog.getExistingDirectory(self, "انتخاب پوشه فایل‌های صوتی", self.txt_audio_root.text())
+        if d:
+            self.txt_audio_root.setText(d)
+
+    def _audio_start_scan(self):
+        root = self.txt_audio_root.text().strip()
+        if not root:
+            QMessageBox.information(self, "مسیر خالی", "لطفاً ابتدا پوشه فایل‌های صوتی را انتخاب کنید.")
+            return
+        self.btn_audio_scan.setEnabled(False)
+        self.btn_audio_start.setEnabled(False)
+        self._audio_log(f"در حال اسکن پوشه: {root}")
+
+        def worker():
+            try:
+                st = scan_audio_folder(
+                    Path(root),
+                    existing_state=self.audio_state,
+                    on_progress=lambda i, n, rel: self.audio_bridge.scan_progress.emit(i, n, rel),
+                )
+                self.audio_bridge.scan_done.emit(st)
+            except Exception as e:
+                self.audio_bridge.scan_error.emit(str(e))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _audio_on_scan_progress(self, i: int, total: int, rel: str):
+        self.lbl_akpi_status.setText(f"اسکن {i}/{total}")
+
+    def _audio_on_scan_done(self, state: dict):
+        self.audio_state = state
+        self.btn_audio_scan.setEnabled(True)
+        self.btn_audio_start.setEnabled(True)
+        self._audio_populate_table()
+        self._audio_refresh_kpis()
+        self.lbl_akpi_status.setText("آماده")
+        s = summarize_audio_state(state)
+        self._audio_log(
+            f"اسکن کامل شد: {s['total_files']} فایل صوتی | در انتظار: {s['counts'].get('PENDING', 0)} | "
+            f"رد‌شده (≤72k): {s['counts'].get('SKIPPED_ALREADY_LOW', 0)} | "
+            f"صرفه‌جویی تخمینی: {s['est_remaining_savings_gb']:.2f} GB"
+        )
+
+    def _audio_on_scan_error(self, msg: str):
+        self.btn_audio_scan.setEnabled(True)
+        self.btn_audio_start.setEnabled(True)
+        self.lbl_akpi_status.setText("خطا در اسکن")
+        self._audio_log(f"خطای اسکن: {msg}")
+        QMessageBox.warning(self, "خطا در اسکن", msg)
+
+    def _audio_populate_table(self):
+        items = sorted(self.audio_state.get("items", {}).values(), key=lambda x: x.get("rel", ""))
+        self.audio_table.setRowCount(len(items))
+        self.audio_row_by_key.clear()
+        for row, it in enumerate(items):
+            key = it["key"]
+            self.audio_row_by_key[key] = row
+            for col in range(7):
+                cell = QTableWidgetItem("")
+                if col in (1, 2, 3, 4, 5):
+                    cell.setTextAlignment(Qt.AlignCenter)
+                self.audio_table.setItem(row, col, cell)
+            self._audio_update_row(key, it)
+
+    def _audio_update_row(self, key: str, it: dict):
+        row = self.audio_row_by_key.get(key)
+        if row is None:
+            return
+        st = it.get("status", "PENDING")
+        self.audio_table.item(row, 0).setText(it.get("rel", ""))
+        self.audio_table.item(row, 0).setToolTip(it.get("path", ""))
+        c_st = self.audio_table.item(row, 1)
+        c_st.setText(STATUS_FA.get(st, st))
+        c_st.setBackground(QColor(STATUS_COLOR.get(st, "#475569")))
+        c_st.setForeground(QColor("#ffffff"))
+        self.audio_table.item(row, 2).setText(
+            f"{it.get('codec','')} {it.get('channels',0)}ch {it.get('bitrate_kbps',0):.0f}k"
+        )
+        self.audio_table.item(row, 3).setText(f"{it.get('orig_mb', 0):.2f}")
+        if st == "DONE" and "actual_mb" in it:
+            self.audio_table.item(row, 4).setText(f"{it['actual_mb']:.2f} (واقعی)")
+            self.audio_table.item(row, 5).setText(f"-{it.get('saved_pct', 0):.1f}% ({it.get('saved_mb', 0):.1f} MB)")
+        else:
+            self.audio_table.item(row, 4).setText(f"~{it.get('est_mb', 0):.2f}")
+            self.audio_table.item(row, 5).setText(f"-{it.get('est_saved_pct', 0):.1f}%")
+        self.audio_table.item(row, 6).setText(it.get("note", ""))
+
+    def _audio_refresh_kpis(self):
+        s = summarize_audio_state(self.audio_state)
+        pending = s["counts"].get("PENDING", 0)
+        done = s["counts"].get("DONE", 0)
+        skipped = s["counts"].get("SKIPPED_ALREADY_LOW", 0)
+        target = done + pending + s["counts"].get("ENCODING", 0) + s["counts"].get("VERIFYING", 0) + s["counts"].get("REPLACING", 0)
+        self.lbl_akpi_done.setText(f"{done} / {target}")
+        self.lbl_akpi_skip.setText(str(skipped))
+        self.lbl_akpi_saved.setText(f"{s['actual_saved_gb']:.2f} / ~{s['est_remaining_savings_gb']:.2f} GB")
+        self.audio_bar.setValue(int(done / target * 100) if target else 0)
+        self.audio_bar.setFormat(f"{done} از {target} فایل (%p%)")
+
+    def _audio_start(self):
+        if self.audio_engine.is_running:
+            if self.audio_engine.is_paused:
+                self.audio_engine.toggle_pause()
+            return
+        pending = [it for it in self.audio_state.get("items", {}).values() if it.get("status") == "PENDING"]
+        if not pending:
+            QMessageBox.information(self, "صف خالی", "فایل صوتی در انتظاری وجود ندارد. ابتدا پوشه را اسکن کنید.")
+            return
+        backup = bool(self.cmb_audio_backup.currentData())
+        ans = QMessageBox.question(
+            self,
+            "تأیید فشرده‌سازی صوتی",
+            f"تعداد فایل در صف: {len(pending)}\n"
+            f"تنظیم: MP3 64k Mono 44.1 kHz (با حفظ متادیتا)\n"
+            f"کارگران موازی: {self.spn_audio_workers.value()}\n"
+            f"نسخه قدیمی: {'نگهداری در _backup_originals' if backup else 'حذف پس از دیکود کامل و SHA-256'}\n\n"
+            "شروع شود؟",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.Yes,
+        )
+        if ans != QMessageBox.Yes:
+            return
+        opts = AudioRunOptions(
+            workers=self.spn_audio_workers.value(),
+            keep_backup=backup,
+            prevent_sleep=self.chk_audio_no_sleep.isChecked(),
+        )
+        if not self.audio_engine.start(self.audio_state, opts):
+            QMessageBox.warning(self, "قفل اجرا", "یک پردازش دیگر (ویدئو یا صوتی / GUI یا MCP) در حال اجراست.")
+
+    def _audio_pause(self):
+        paused = self.audio_engine.toggle_pause()
+        self.btn_audio_pause.setText("▶ ادامه" if paused else "⏸ مکث فوری")
+
+    def _audio_stop(self):
+        self.audio_engine.request_stop()
+        self.btn_audio_stop.setEnabled(False)
+
+    def _audio_on_item_update(self, key: str, entry: dict):
+        self.audio_state["items"][key] = entry
+        self._audio_update_row(key, entry)
+        self._audio_refresh_kpis()
+        self._refresh_drives()
+
+    def _audio_on_queue_state(self, code: str):
+        labels = {
+            "IDLE": "آماده",
+            "RUNNING": "در حال پردازش",
+            "PAUSED": "مکث موقت",
+            "STOPPING_AFTER_CURRENT": "توقف پس از فایل‌های جاری",
+        }
+        self.lbl_akpi_status.setText(labels.get(code, code))
+        running = code != "IDLE"
+        self.btn_audio_start.setEnabled(not running)
+        self.btn_audio_scan.setEnabled(not running)
+        self.btn_audio_pause.setEnabled(running)
+        self.btn_audio_stop.setEnabled(running and code != "STOPPING_AFTER_CURRENT")
+        if not running:
+            self.btn_audio_pause.setText("⏸ مکث فوری")
+
+    def _audio_on_finished(self, summary: dict):
+        self._audio_refresh_kpis()
+        self._refresh_drives()
+        self._audio_log(
+            f"■ پایان صف صوتی — تکمیل‌شده: {summary['done']} | HOLD: {summary['hold']} | "
+            f"خطا: {summary['failed']} | آزادشده: {summary['freed_mb']/1024:.2f} GB"
+        )
+        try:
+            export_audio_csv(self.audio_state)
+        except Exception:
+            pass
+
+    def _audio_open_csv(self):
+        try:
+            export_audio_csv(self.audio_state)
+        except Exception:
+            pass
+        self._open_file_in_os(audio_report_path())
 
     def _populate_table(self):
         self.table.setRowCount(len(self.videos))
@@ -711,8 +1058,12 @@ class MainWindow(QMainWindow):
         self._open_file_in_os(config.REPORT_CSV)
 
     def closeEvent(self, event):
-        if not self.engine.is_running:
+        if not self.engine.is_running and not self.audio_engine.is_running:
             event.accept()
+            return
+        if self.audio_engine.is_running and not self.engine.is_running:
+            QMessageBox.information(self, "پردازش صوتی در حال اجراست", "برای ایمنی فایل‌ها، لطفاً اول «توقف پس از فایل‌های جاری» را بزنید.")
+            event.ignore()
             return
         box = QMessageBox(self)
         box.setWindowTitle("پردازش در حال اجراست")

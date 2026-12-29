@@ -1,10 +1,10 @@
 # Media Archive Compressor
 
-A safe, resumable desktop GUI and MCP server for compressing large lecture/workshop video archives while keeping **small or faint text (whiteboards and screen-shares) readable** and **speaker audio clear**.
+A safe, resumable desktop GUI and MCP server for compressing large lecture/workshop archives: **video archives** (keeping small or faint whiteboard/screen-share text readable and speaker audio clear) and **standalone audio archives** (batch `MP3 64 kbps mono 44.1 kHz` with metadata preserved and automatic skipping of already small files `<= 72 kbps`).
 
-- **Desktop GUI (`main_gui.py`):** Native RTL Persian PyQt5 dashboard with live progress, instant OS-level pause/resume, graceful stop, per-video preset overrides, and drive free-space monitoring.
-- **MCP Server (`mcp_server.py`):** Clean 12-tool `FastMCP` (`stdio`) server for inspecting plans, adjusting presets, starting/pausing/stopping queues, checking live progress/logs, and exporting CSV reports from any MCP client.
-- **6-Gate Safety Engine (`engine.py`):** Encodes to staging first and never overwrites or deletes an original until every check passes (disk space → encode → smaller size → stream/resolution/duration match → full decode with zero errors → SHA-256 copy check + atomic swap).
+- **Desktop GUI (`main_gui.py`):** Native RTL Persian PyQt5 dashboard with two tabs — **Video** (live progress, instant OS-level pause/resume, graceful stop, per-video preset overrides, drive free-space monitor) and **Audio** (folder scan, auto-skip `<= 72 kbps`, parallel `MP3 64k mono` batching).
+- **MCP Server (`mcp_server.py`):** Clean 19-tool `FastMCP` (`stdio`) server for inspecting plans, adjusting presets, scanning/compressing standalone audio, starting/pausing/stopping queues, checking live progress/logs, and exporting CSV reports from any MCP client.
+- **6-Gate Safety Engine (`engine.py` & `audio_engine.py`):** Encodes to staging first and never overwrites or deletes an original until every check passes (disk space → encode → smaller size → stream/resolution/duration match → full decode with zero errors → SHA-256 copy check + atomic swap).
 
 ---
 
@@ -159,7 +159,9 @@ Example MCP client configuration:
 }
 ```
 
-#### Available MCP Tools (12)
+#### Available MCP Tools (19)
+
+**Video (12):**
 
 | Tool | Purpose |
 | --- | --- |
@@ -175,6 +177,18 @@ Example MCP client configuration:
 | `cancel_current()` | Cancel active encode, remove temp files, keep original intact |
 | `get_logs(limit)` | Fetch recent timestamped session logs |
 | `export_report()` | Write and return path to `progress_report.csv` |
+
+**Standalone Audio — `MP3 64k Mono 44.1 kHz` (7):**
+
+| Tool | Purpose |
+| --- | --- |
+| `scan_audio(root_dir)` | Recursively scan standalone audio-only files (`ffprobe`); auto-skips `<= 72 kbps` and files with video streams |
+| `get_audio_status()` | Return audio queue state, counts, savings, and last run summary |
+| `list_audio_files(status, limit, offset)` | Browse scanned audio files with codec, channels, bitrate, status, and savings |
+| `start_audio_batch(workers, keep_backup, low_priority, prevent_sleep)` | Start parallel `MP3 64k mono 44.1 kHz` compression (metadata preserved, no filters, decode + duration + SHA-256 verified) |
+| `toggle_audio_pause()` | Instantly suspend or resume all active audio `ffmpeg` workers |
+| `stop_audio_batch()` | Gracefully stop launching new audio files (in-flight files finish and verify safely) |
+| `export_audio_report()` | Write and return path to `audio_report.csv` |
 
 ---
 
@@ -192,8 +206,8 @@ Tests run inside an isolated temporary directory and never modify real media fil
 
 این ابزار برای فشرده‌سازی ایمن و قابل توقف/ادامه آرشیوهای ویدئویی آموزشی ساخته شده است؛ رزولوشن کامل اصلی حفظ می‌شود، برای وایت‌بورد کم‌رنگ و گفت‌وگوی نزدیک حداقل `15fps` و برای اشتراک صفحه و دوربین اتاق `10fps` اعمال می‌شود و صدای ویدئوها به `AAC 96k` مونو (یا `copy` در صورت کم‌حجم بودن) تبدیل می‌گردد. هر فایل پیش از جایگزینی **۶ مرحله کنترل سلامت** (فضای دیسک، انکود موقت، کاهش واقعی حجم، تطابق استریم و مدت‌زمان، دیکود کامل و تأیید **SHA-256**) را طی می‌کند.
 
-- اجرای رابط گرافیکی: `python main_gui.py` یا `Start Video Compressor.bat`
-- اجرای سرور MCP (با ۱۲ ابزار کامل): `python mcp_server.py`
+- اجرای رابط گرافیکی: `python main_gui.py` یا `Start Video Compressor.bat` (شامل تب ویدئوها و تب فایل‌های صوتی `MP3 64k Mono` با اسکن و رد کردن خودکار `≤ 72 kbps`)
+- اجرای سرور MCP (با ۱۹ ابزار کامل: ۱۲ ابزار ویدئو + ۷ ابزار صوتی): `python mcp_server.py`
 - پیکربندی مسیرها از طریق متغیرهای محیطی (`VAC_PLAN_DIR` و…) یا فایل محلی `config.local.json` انجام می‌شود تا هیچ مسیر یا دیتای شخصی وارد مخزن نشود.
 
 ## Documentation
