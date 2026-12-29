@@ -79,7 +79,7 @@ MCP clients connect to `mcp_server.py` over `stdio` and can:
 - **Multi-audio videos (`> 1` audio track):**
   - The GUI opens a modal selection dialog listing every audio track (codec, channels, bitrate, sample rate, language/title, planned action), with a **20-second sample playback** button for each track and checkboxes to keep or remove tracks (**at least 1 track must remain selected**).
   - Every kept track is processed according to the standard audio rule (`COPY` or `AAC 96k mono`) and verified by exact stream count in Gate 4.
-  - **Default & 1-minute timeout:** Default selection is **Track 1 kept, all other tracks removed**. If the user has not decided within **60 seconds** of the dialog opening, this default is applied automatically and processing proceeds without blocking an unattended queue. The same default (`Track 1 only`) applies in headless/MCP runs without a GUI callback, and the final track choice (including whether timeout triggered) is recorded in `state.json` and `progress_report.csv`.
+  - **Default & 30-second timeout:** Default selection is **Track 1 kept, all other tracks removed**. If the user has not decided within **30 seconds** of the dialog opening, this default is applied automatically and processing proceeds without blocking an unattended queue. The same default (`Track 1 only`) applies in headless/MCP runs without a GUI callback, and the final track choice (including whether timeout triggered) is recorded in `state.json` and `progress_report.csv`.
 - **Video profiles (`PRESET_PARAMS`):**
   - `COPY_VIDEO`: `-c:v copy` (no video re-encode).
   - `WHITEBOARD_FAINT`: `libx265 -preset fast -crf 26 -x265-params aq-mode=2:no-sao=1`.

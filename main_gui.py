@@ -216,7 +216,7 @@ class PreviewBridge(QObject):
 
 
 class MultiAudioDialog(QDialog):
-    """Prompts the user to audition and keep/remove tracks on multi-audio videos (60s auto-default)."""
+    """Prompts the user to audition and keep/remove tracks on multi-audio videos (30s auto-default)."""
 
     def __init__(
         self,
@@ -226,7 +226,7 @@ class MultiAudioDialog(QDialog):
         src_path: Path,
         duration_s: float,
         audio_streams: List[dict],
-        timeout_s: int = 60,
+        timeout_s: int = 30,
     ):
         super().__init__(parent)
         self.setWindowTitle(f"انتخاب ترک‌های صوتی — #{idx:03d}")
@@ -1520,7 +1520,7 @@ class MainWindow(QMainWindow):
             "result": ([0], True),
         }
         self.bridge.choose_audio.emit(req)
-        ev.wait(timeout=70.0)
+        ev.wait(timeout=40.0)
         return req["result"]
 
     def _on_choose_audio(self, req: dict):
@@ -1532,7 +1532,7 @@ class MainWindow(QMainWindow):
                 req["src"],
                 req["dur"],
                 req["streams"],
-                timeout_s=60,
+                timeout_s=30,
             )
             dlg.exec_()
             req["result"] = (dlg.selected_positions, dlg.timed_out)

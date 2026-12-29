@@ -46,20 +46,31 @@ PRESET_PARAMS = {
 
 ES_CONTINUOUS = 0x80000000
 ES_SYSTEM_REQUIRED = 0x00000001
+ES_AWAYMODE_REQUIRED = 0x00000040
 BELOW_NORMAL_PRIORITY_CLASS = 0x00004000
 CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
 
 
-def set_prevent_sleep(enable: bool) -> None:
+def set_prevent_sleep(enable: bool) -> bool:
+    """Prevent Windows sleep/away-mode while a queue or batch is running.
+
+    Sets explicit uint32 argtypes/restype for 64-bit Python safety and falls back to
+    ES_CONTINUOUS | ES_SYSTEM_REQUIRED if ES_AWAYMODE_REQUIRED is unsupported.
+    """
     if sys.platform != "win32":
-        return
+        return False
     try:
+        fn = ctypes.windll.kernel32.SetThreadExecutionState
+        fn.argtypes = [ctypes.c_uint32]
+        fn.restype = ctypes.c_uint32
         if enable:
-            ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)
-        else:
-            ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS)
+            flags = ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_AWAYMODE_REQUIRED
+            if fn(flags) != 0:
+                return True
+            return fn(ES_CONTINUOUS | ES_SYSTEM_REQUIRED) != 0
+        return fn(ES_CONTINUOUS) != 0
     except Exception:
-        pass
+        return False
 
 
 def get_drive_free_gb(path_or_drive: str) -> Optional[float]:
@@ -873,6 +884,8 @@ class CompressionEngine:
             for pos, video in enumerate(queue, start=1):
                 if self._stop_after_current or self._cancel_current:
                     break
+                if opts.prevent_sleep:
+                    set_prevent_sleep(True)
                 idx = video["idx"]
                 staged_tmp = STAGING_DIR / f"v{idx:03d}.tmp.mp4"
                 try:
@@ -910,14 +923,14 @@ class CompressionEngine:
                         self.on_log(f"  ⚠ توقف روی #{idx:03d}: {note}")
                         break
 
-                    # Multi-audio detection: ask user (with 60s default -> Track 1 only)
+                    # Multi-audio detection: ask user (with 30s default -> Track 1 only)
                     src_audio_streams = src_info.get("audio_streams") or []
                     selected_audio_tracks: Optional[List[int]] = None
                     multi_audio_note = ""
                     if len(src_audio_streams) > 1:
                         if self.on_choose_audio_tracks is not None:
                             self.on_log(
-                                f"  🎧 #{idx:03d} دارای {len(src_audio_streams)} ترک صوتی است — در انتظار انتخاب کاربر (پیش‌فرض پس از ۶۰ ثانیه: فقط ترک ۱)..."
+                                f"  🎧 #{idx:03d} دارای {len(src_audio_streams)} ترک صوتی است — در انتظار انتخاب کاربر (پیش‌فرض پس از ۳۰ ثانیه: فقط ترک ۱)..."
                             )
                             chosen, timed_out = self.on_choose_audio_tracks(
                                 idx, video["name"], src, src_info["duration"], src_audio_streams
@@ -929,7 +942,7 @@ class CompressionEngine:
                             selected_audio_tracks = cleaned
                             human_tracks = ", ".join(str(p + 1) for p in cleaned)
                             if timed_out:
-                                multi_audio_note = f" | ترک‌های صوتی: [{human_tracks}] (پیش‌فرض پس از ۶۰ ثانیه)"
+                                multi_audio_note = f" | ترک‌های صوتی: [{human_tracks}] (پیش‌فرض پس از ۳۰ ثانیه)"
                                 self.on_log(f"  ⏱ #{idx:03d} زمان تصمیم تمام شد — اعمال پیش‌فرض (فقط ترک {human_tracks}).")
                             else:
                                 multi_audio_note = f" | ترک‌های صوتی: [{human_tracks}] (انتخاب کاربر)"

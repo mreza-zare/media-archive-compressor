@@ -679,7 +679,7 @@ class TestEngineAndMcp(unittest.TestCase):
         self.assertTrue(all(s["channels"] == 1 for s in after_both["audio_streams"]))
         self.assertIn("[1, 2]", self.engine.load_state(recover=False)["items"]["20"]["note"])
 
-        # Engine run simulating 60s timeout -> applies default [0] (1 track) and records note
+        # Engine run simulating 30s timeout -> applies default [0] (1 track) and records note
         src_timeout = self.tmp / "multi_timeout.mp4"
         make_two_track(src_timeout)
         v_to = dict(self.videos[0], idx=21, path=str(src_timeout), preset="COPY_VIDEO")
@@ -699,7 +699,7 @@ class TestEngineAndMcp(unittest.TestCase):
         self.assertEqual(res_to[0]["done"], 1)
         after_to = self.engine.probe_media(src_timeout)
         self.assertEqual(len(after_to["audio_streams"]), 1)
-        self.assertIn("پیش‌فرض پس از ۶۰ ثانیه", self.engine.load_state(recover=False)["items"]["21"]["note"])
+        self.assertIn("پیش‌فرض پس از ۳۰ ثانیه", self.engine.load_state(recover=False)["items"]["21"]["note"])
 
 
 if __name__ == "__main__":
