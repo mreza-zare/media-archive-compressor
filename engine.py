@@ -6,6 +6,7 @@ import ctypes
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -123,6 +124,11 @@ def _retry_fs(op: Callable[[], object], retries: int = 8, base_delay: float = 0.
                 raise
     if last_err is not None:
         raise last_err
+
+
+def _normalize_ffmpeg_error(line: str) -> str:
+    """Strip ephemeral FFmpeg object heap pointers like '[null @ 00000144ca3bea80]'."""
+    return re.sub(r"\[([^\]@]+)@\s*0?x?[0-9a-fA-F]+\]", r"[\1@ PTR]", line.strip())
 
 
 def _safe_replace(src: Path, dst: Path, retries: int = 8) -> None:
@@ -1060,8 +1066,8 @@ class CompressionEngine:
                                 self._record(state, all_videos, idx, "PENDING", note="لغو شد در مرحله بررسی")
                                 summary["cancelled"] = True
                                 break
-                            new_lines = {ln.strip() for ln in err_dec.splitlines() if ln.strip()}
-                            src_lines = {ln.strip() for ln in err_src_dec.splitlines() if ln.strip()}
+                            new_lines = {_normalize_ffmpeg_error(ln) for ln in err_dec.splitlines() if ln.strip()}
+                            src_lines = {_normalize_ffmpeg_error(ln) for ln in err_src_dec.splitlines() if ln.strip()}
                             if rc_src_dec == 0 and new_lines and new_lines.issubset(src_lines):
                                 preexisting_warn = True
                                 self.on_log(f"  ℹ #{idx:03d} هشدار دیکود عیناً در فایل منبع هم وجود داشت — عبور امن")

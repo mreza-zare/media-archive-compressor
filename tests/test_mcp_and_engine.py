@@ -597,13 +597,19 @@ class TestEngineAndMcp(unittest.TestCase):
                     time.sleep(0.05)
             return results[0]
 
-        # Same warning already in source -> passes (DONE)
-        r_same = run_gate5("mmco: unref short failure\n", "mmco: unref short failure\n")
+        # Same warning already in source (even with different FFmpeg heap pointer) -> passes (DONE)
+        r_same = run_gate5(
+            "[null @ 00000257b1193c00] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 158930 >= 158930\n",
+            "[null @ 00000144ca3bea80] Application provided invalid, non monotonically increasing dts to muxer in stream 0: 158930 >= 158930\n",
+        )
         self.assertEqual(r_same["done"], 1)
         self.assertEqual(r_same["hold"], 0)
         # Restore source (since DONE replaced it) and test brand-new decode error -> HOLD
         src_c.write_bytes(b"0" * 5000)
-        r_new = run_gate5("mmco: unref short failure\n", "brand new corrupt frame\n")
+        r_new = run_gate5(
+            "[null @ 00000257b1193c00] mmco: unref short failure\n",
+            "[null @ 00000144ca3bea80] brand new corrupt frame\n",
+        )
         self.assertEqual(r_new["done"], 0)
         self.assertEqual(r_new["hold"], 1)
 
