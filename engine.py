@@ -19,6 +19,7 @@ from typing import Callable, List, Optional, Tuple
 import psutil
 
 import config
+import cooldown_sync
 
 FFMPEG = config.FFMPEG
 FFPROBE = config.FFPROBE
@@ -779,6 +780,40 @@ class CompressionEngine:
                     pass
         self.on_log("✖ دستور لغو فوری فایل جاری صادر شد — فایل اصلی دست‌نخورده می‌ماند.")
 
+    def _maybe_run_cooldown(
+        self,
+        idx: int,
+        work_limit_s: float,
+        rest_limit_s: float,
+        opts: RunOptions,
+        pct: float,
+        elapsed: float,
+        cur_mb: float,
+    ) -> float:
+        now = time.time()
+        ext = cooldown_sync.read_cooldown()
+        peer_active, peer_rem = cooldown_sync.is_other_cooldown_active(ext, "media-archive-compressor", now)
+        if peer_active:
+            peer_name = str(ext.get("owner") or "thermal-guard")
+            m, s = divmod(int(round(peer_rem)), 60)
+            self.on_log(f"🧊 استراحت دوره‌ای با {peer_name} هم‌زمان شد — انتظار فقط {m:02d}:{s:02d} باقیمانده.")
+            return self._run_cooldown(
+                idx, min(rest_limit_s, peer_rem), opts.cooldown_work_min, opts, pct, elapsed, cur_mb, write_owner=False
+            )
+        try:
+            ext_end = float(ext.get("last_cooldown_ended") or 0.0)
+        except (TypeError, ValueError):
+            ext_end = 0.0
+        if ext_end > 0.0 and 0.0 <= (now - ext_end) < work_limit_s:
+            self._work_since_cool_s = max(0.0, now - ext_end)
+            left_min = max(0.0, (work_limit_s - self._work_since_cool_s) / 60.0)
+            peer_name = str(ext.get("last_owner") or "thermal-guard")
+            self.on_log(f"🧊 استراحت دوره‌ای با {peer_name} هماهنگ شد — حدود {left_min:.0f} دقیقه تا نوبت بعدی.")
+            return 0.0
+        return self._run_cooldown(
+            idx, rest_limit_s, opts.cooldown_work_min, opts, pct, elapsed, cur_mb, write_owner=True
+        )
+
     def _run_cooldown(
         self,
         idx: int,
@@ -788,9 +823,12 @@ class CompressionEngine:
         pct: float,
         elapsed: float,
         cur_mb: float,
+        write_owner: bool = True,
     ) -> float:
         """Suspend active ffmpeg for periodic cooling while keeping sleep prevention active."""
         t_cool_start = time.time()
+        if write_owner:
+            cooldown_sync.mark_cooldown_started("media-archive-compressor", "duty", rest_s, now=t_cool_start)
         with self._lock:
             self._in_cooldown = True
             if self._ps_proc is not None and not self._paused:
@@ -825,6 +863,11 @@ class CompressionEngine:
                     self.on_progress(idx, f"استراحت و خنک‌سازی ({m:02d}:{s:02d} مانده)", pct, 0.0, elapsed, 0.0, cur_mb)
         finally:
             self._work_since_cool_s = 0.0
+            if write_owner:
+                if remaining <= 0:
+                    cooldown_sync.mark_cooldown_ended("media-archive-compressor")
+                else:
+                    cooldown_sync.clear_owned_cooldown("media-archive-compressor")
             with self._lock:
                 self._in_cooldown = False
                 if self._ps_proc is not None and not self._paused:
@@ -899,6 +942,27 @@ class CompressionEngine:
         last_emit = 0.0
         last_pct = 0.0
         last_tick = time.time()
+        last_seen_ext_end = 0.0
+
+        def _sync_work_tick(now_ts: float) -> None:
+            nonlocal last_tick, last_seen_ext_end
+            delta = max(0.0, now_ts - last_tick)
+            last_tick = now_ts
+            # Ignore long stalls (e.g., external suspend by thermal-guard or OS sleep)
+            if delta > 15.0:
+                paused_extra = delta
+            else:
+                self._work_since_cool_s += delta
+                paused_extra = 0.0
+            if work_limit_s > 0 and (paused_extra > 0 or now_ts - last_emit >= 5.0):
+                ext = cooldown_sync.read_cooldown()
+                try:
+                    ext_end = float(ext.get("last_cooldown_ended") or 0.0)
+                except (TypeError, ValueError):
+                    ext_end = 0.0
+                if ext_end > last_seen_ext_end and 0.0 <= (now_ts - ext_end) < work_limit_s:
+                    last_seen_ext_end = ext_end
+                    self._work_since_cool_s = max(0.0, now_ts - ext_end)
 
         try:
             if parse_progress and proc.stdout:
@@ -911,8 +975,7 @@ class CompressionEngine:
                         paused_accum += time.time() - tp
                         last_tick = time.time()
                     now = time.time()
-                    self._work_since_cool_s += max(0.0, now - last_tick)
-                    last_tick = now
+                    _sync_work_tick(now)
                     line = line.strip()
                     if line.startswith("out_time_us="):
                         val = line.split("=", 1)[1]
@@ -937,8 +1000,8 @@ class CompressionEngine:
                         and not self._cancel_current
                     ):
                         elapsed = max(0.05, time.time() - t_start - paused_accum)
-                        paused_accum += self._run_cooldown(
-                            idx, rest_limit_s, opts.cooldown_work_min, opts, last_pct, elapsed, total_size_b / 1048576.0
+                        paused_accum += self._maybe_run_cooldown(
+                            idx, work_limit_s, rest_limit_s, opts, last_pct, elapsed, total_size_b / 1048576.0
                         )
                         last_tick = time.time()
             else:
@@ -952,8 +1015,7 @@ class CompressionEngine:
                         last_tick = time.time()
                     time.sleep(0.25)
                     now = time.time()
-                    self._work_since_cool_s += max(0.0, now - last_tick)
-                    last_tick = now
+                    _sync_work_tick(now)
                     elapsed = max(0.05, now - t_start - paused_accum)
                     self.on_progress(idx, stage_fa, 0.0, 0.0, elapsed, 0.0, 0.0)
                     if (
@@ -962,8 +1024,8 @@ class CompressionEngine:
                         and not self._stop_after_current
                         and not self._cancel_current
                     ):
-                        paused_accum += self._run_cooldown(
-                            idx, rest_limit_s, opts.cooldown_work_min, opts, 0.0, elapsed, 0.0
+                        paused_accum += self._maybe_run_cooldown(
+                            idx, work_limit_s, rest_limit_s, opts, 0.0, elapsed, 0.0
                         )
                         last_tick = time.time()
         finally:

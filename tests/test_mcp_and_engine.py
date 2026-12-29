@@ -128,8 +128,14 @@ class TestEngineAndMcp(unittest.TestCase):
 
         import mcp_server
         self.mcp_server = mcp_server
+        self._orig_cooldown_env = os.environ.get("MEDIA_SUITE_COOLDOWN_FILE")
+        os.environ["MEDIA_SUITE_COOLDOWN_FILE"] = str(self.tmp / "cooldown_state.json")
 
     def tearDown(self):
+        if self._orig_cooldown_env is None:
+            os.environ.pop("MEDIA_SUITE_COOLDOWN_FILE", None)
+        else:
+            os.environ["MEDIA_SUITE_COOLDOWN_FILE"] = self._orig_cooldown_env
         p = self._orig_paths
         (
             self.config.PLAN_DIR, self.config.STAGING_DIR, self.config.PLAN_JSON,
@@ -783,6 +789,45 @@ class TestEngineAndMcp(unittest.TestCase):
         self.assertLess(time.time() - t_cancel, 5.0)
         self.assertTrue(done2[0]["cancelled"])
         self.assertTrue(src2.exists())
+
+    def test_cross_app_cooldown_coordination(self):
+        import time
+        import cooldown_sync
+
+        # 1. Recent cooldown ended by thermal-guard skips redundant rest and resets clock
+        logs = []
+        eng = self.engine.CompressionEngine(
+            on_log=logs.append,
+            on_item_update=lambda *a: None,
+            on_progress=lambda *a: None,
+            on_queue_state=lambda s: None,
+            on_finished=lambda s: None,
+        )
+        now = time.time()
+        cooldown_sync.mark_cooldown_ended("thermal-guard", now=now - 60.0)
+        opts = self.engine.RunOptions(prevent_sleep=False, cooldown_work_min=45.0, cooldown_rest_min=5.0)
+        slept = eng._maybe_run_cooldown(1, 2700.0, 300.0, opts, 10.0, 10.0, 5.0)
+        self.assertEqual(slept, 0.0)
+        self.assertGreaterEqual(eng._work_since_cool_s, 59.0)
+        self.assertLess(eng._work_since_cool_s, 75.0)
+        self.assertTrue(any("thermal-guard" in m for m in logs))
+
+        # 2. Active cooldown owned by thermal-guard waits only remaining time (never overwrites owner)
+        logs2 = []
+        eng2 = self.engine.CompressionEngine(
+            on_log=logs2.append,
+            on_item_update=lambda *a: None,
+            on_progress=lambda *a: None,
+            on_queue_state=lambda s: None,
+            on_finished=lambda s: None,
+        )
+        cooldown_sync.mark_cooldown_started("thermal-guard", "duty", 0.5)
+        t0 = time.time()
+        waited = eng2._maybe_run_cooldown(1, 2700.0, 300.0, opts, 10.0, 10.0, 5.0)
+        self.assertGreaterEqual(waited, 0.4)
+        self.assertLess(time.time() - t0, 3.0)
+        self.assertEqual(cooldown_sync.read_cooldown().get("owner"), "thermal-guard")
+        self.assertTrue(any("هم‌زمان" in m for m in logs2))
 
 
 if __name__ == "__main__":

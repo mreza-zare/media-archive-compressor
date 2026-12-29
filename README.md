@@ -238,7 +238,7 @@ Designed to run cleanly alongside its sibling MCP-enabled repositories:
 1. **`meeting-silence-tool`** cuts long no-speech gaps first (`planner.discover_media_files` automatically ignores `<stem> - old.<ext>` / `- old2` backups).
 2. **`compression-calculator`** estimates post-cut sizes with `P10–P90` bands and self-calibrates from completed `video_plan.json` + `state.json` and `audio_report.csv` rows (anonymized SHA-1 IDs).
 3. **`media-archive-compressor`** (this repo) plans and runs 6-gate video and parallel `MP3 64k mono` audio compression.
-4. **`thermal-guard`** monitors CPU/GPU/SSD/battery health (`check_thermal_ok` pre-flight gate) and guards `ffmpeg.exe` across both `meeting-silence-tool` and `media-archive-compressor`.
+4. **`thermal-guard`** monitors CPU/GPU/SSD/battery health (`check_thermal_ok` pre-flight gate) and guards `ffmpeg.exe` across both `meeting-silence-tool` and `media-archive-compressor`. Both apps automatically coordinate periodic cooldowns through a shared local `cooldown_state.json` (override with `MEDIA_SUITE_COOLDOWN_FILE`) so you can run both with cooldown enabled without resting twice.
 
 ## License
 
