@@ -53,6 +53,7 @@ from engine import (
     CompressionEngine,
     RunOptions,
     build_queue,
+    cleanup_temp_files,
     effective_preset,
     export_csv,
     get_drive_free_gb,
@@ -61,6 +62,7 @@ from engine import (
     load_state,
     save_state,
 )
+from planner import analyze_video_library
 
 STATUS_FA = {
     "PENDING": "در انتظار",
@@ -202,6 +204,13 @@ class AudioBridge(QObject):
     scan_error = pyqtSignal(str)
 
 
+class PlannerBridge(QObject):
+    log = pyqtSignal(str)
+    progress = pyqtSignal(int, int, str)
+    done = pyqtSignal(dict)
+    error = pyqtSignal(str)
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -247,6 +256,14 @@ class MainWindow(QMainWindow):
             on_queue_state=self.audio_bridge.queue_state.emit,
             on_finished=self.audio_bridge.finished.emit,
         )
+
+        self._planner_running = False
+        self._planner_stop_event = None
+        self.planner_bridge = PlannerBridge()
+        self.planner_bridge.log.connect(self._plan_log)
+        self.planner_bridge.progress.connect(self._plan_on_progress)
+        self.planner_bridge.done.connect(self._plan_on_done)
+        self.planner_bridge.error.connect(self._plan_on_error)
 
         self._build_ui()
         self._populate_table()
@@ -449,8 +466,11 @@ class MainWindow(QMainWindow):
         btn_open_html.clicked.connect(lambda: self._open_file_in_os(config.PLAN_DIR / "video_plan.html"))
         btn_open_csv = QPushButton("باز کردن گزارش CSV")
         btn_open_csv.clicked.connect(self._open_csv)
+        btn_cleanup = QPushButton("پاک‌سازی فایل‌های موقت")
+        btn_cleanup.clicked.connect(self._on_cleanup_temp)
         util_row.addWidget(btn_toggle_log)
         util_row.addStretch(1)
+        util_row.addWidget(btn_cleanup)
         util_row.addWidget(btn_open_html)
         util_row.addWidget(btn_open_csv)
         root.addLayout(util_row)
@@ -464,6 +484,10 @@ class MainWindow(QMainWindow):
         tabs.addTab(audio_tab, "فشرده‌سازی صوتی (MP3 64k Mono)")
         self._build_audio_tab(audio_tab)
 
+        planner_tab = QWidget()
+        tabs.addTab(planner_tab, "اسکن و پلن‌ساز ویدئو")
+        self._build_planner_tab(planner_tab)
+
     def _build_audio_tab(self, parent: QWidget):
         lay = QVBoxLayout(parent)
         lay.setContentsMargins(14, 12, 14, 12)
@@ -471,8 +495,10 @@ class MainWindow(QMainWindow):
 
         scan_frame = QFrame()
         scan_frame.setObjectName("card")
-        srow = QHBoxLayout(scan_frame)
-        srow.setContentsMargins(12, 10, 12, 10)
+        s_lay = QVBoxLayout(scan_frame)
+        s_lay.setContentsMargins(12, 10, 12, 10)
+        s_lay.setSpacing(6)
+        srow = QHBoxLayout()
         srow.setSpacing(8)
         srow.addWidget(QLabel("پوشه فایل‌های صوتی:"))
         self.txt_audio_root = QLineEdit(self.audio_state.get("root_dir", ""))
@@ -484,6 +510,10 @@ class MainWindow(QMainWindow):
         srow.addWidget(self.txt_audio_root, 1)
         srow.addWidget(btn_browse)
         srow.addWidget(self.btn_audio_scan)
+        s_lay.addLayout(srow)
+        self.chk_audio_shortcuts = QCheckBox("دنبال کردن شورتکات‌های ویندوز (.lnk)")
+        self.chk_audio_shortcuts.setChecked(True)
+        s_lay.addWidget(self.chk_audio_shortcuts)
         lay.addWidget(scan_frame)
 
         akpi = QHBoxLayout()
@@ -578,9 +608,10 @@ class MainWindow(QMainWindow):
         if not root:
             QMessageBox.information(self, "مسیر خالی", "لطفاً ابتدا پوشه فایل‌های صوتی را انتخاب کنید.")
             return
+        follow_sc = self.chk_audio_shortcuts.isChecked()
         self.btn_audio_scan.setEnabled(False)
         self.btn_audio_start.setEnabled(False)
-        self._audio_log(f"در حال اسکن پوشه: {root}")
+        self._audio_log(f"در حال اسکن پوشه: {root} (شورتکات‌های .lnk: {follow_sc})")
 
         def worker():
             try:
@@ -588,6 +619,7 @@ class MainWindow(QMainWindow):
                     Path(root),
                     existing_state=self.audio_state,
                     on_progress=lambda i, n, rel: self.audio_bridge.scan_progress.emit(i, n, rel),
+                    follow_shortcuts=follow_sc,
                 )
                 self.audio_bridge.scan_done.emit(st)
             except Exception as e:
@@ -747,6 +779,227 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
         self._open_file_in_os(audio_report_path())
+
+    def _build_planner_tab(self, parent: QWidget):
+        lay = QVBoxLayout(parent)
+        lay.setContentsMargins(14, 12, 14, 12)
+        lay.setSpacing(10)
+
+        top_card = QFrame()
+        top_card.setObjectName("card")
+        tlay = QVBoxLayout(top_card)
+        tlay.setContentsMargins(12, 10, 12, 10)
+        tlay.setSpacing(8)
+
+        prow = QHBoxLayout()
+        prow.setSpacing(8)
+        prow.addWidget(QLabel("پوشه ویدئوها:"))
+        self.txt_plan_root = QLineEdit("")
+        self.txt_plan_root.setPlaceholderText("مسیر پوشه آرشیو ویدئویی را انتخاب کنید...")
+        btn_pbrowse = QPushButton("انتخاب پوشه...")
+        btn_pbrowse.clicked.connect(self._plan_browse)
+        prow.addWidget(self.txt_plan_root, 1)
+        prow.addWidget(btn_pbrowse)
+        tlay.addLayout(prow)
+
+        orow = QHBoxLayout()
+        orow.setSpacing(10)
+        self.chk_plan_shortcuts = QCheckBox("دنبال کردن شورتکات‌های ویندوز (.lnk)")
+        self.chk_plan_shortcuts.setChecked(True)
+        orow.addWidget(self.chk_plan_shortcuts)
+        orow.addWidget(QLabel("تعداد موازی:"))
+        self.spn_plan_workers = QSpinBox()
+        self.spn_plan_workers.setRange(1, 4)
+        self.spn_plan_workers.setValue(2)
+        orow.addWidget(self.spn_plan_workers)
+        orow.addStretch(1)
+        self.btn_plan_start = QPushButton("▶ شروع تحلیل (3×5s + 6 فریم + کلیپ 15s)")
+        self.btn_plan_start.setObjectName("btnStart")
+        self.btn_plan_start.clicked.connect(self._plan_start)
+        self.btn_plan_stop = QPushButton("⏹ توقف")
+        self.btn_plan_stop.setObjectName("btnCancel")
+        self.btn_plan_stop.setEnabled(False)
+        self.btn_plan_stop.clicked.connect(self._plan_stop)
+        orow.addWidget(self.btn_plan_start)
+        orow.addWidget(self.btn_plan_stop)
+        tlay.addLayout(orow)
+        lay.addWidget(top_card)
+
+        self.plan_bar = QProgressBar()
+        self.plan_bar.setObjectName("totalBar")
+        self.plan_bar.setFormat("آماده")
+        lay.addWidget(self.plan_bar)
+
+        self.lbl_plan_status = QLabel(
+            "هر ویدئو به‌صورت مستقل با نمونه واقعی 3×5s (libx265 CRF 28)، تصویر ۶ فریمی، کلیپ ۱۵ ثانیه‌ای و متریک پیکسل تحلیل می‌شود "
+            "و خروجی video_plan.json / csv / html را می‌سازد (برچسب اولیه PENDING_REVIEW است و هیچ نام پوشه‌ای هاردکد نشده)."
+        )
+        self.lbl_plan_status.setWordWrap(True)
+        self.lbl_plan_status.setStyleSheet("color:#94a3b8;")
+        lay.addWidget(self.lbl_plan_status)
+
+        self.plan_log_box = QPlainTextEdit()
+        self.plan_log_box.setReadOnly(True)
+        lay.addWidget(self.plan_log_box, 1)
+
+        putil = QHBoxLayout()
+        btn_plan_cleanup = QPushButton("پاک‌سازی فایل‌های موقت")
+        btn_plan_cleanup.clicked.connect(self._on_cleanup_temp)
+        btn_plan_html = QPushButton("باز کردن video_plan.html")
+        btn_plan_html.clicked.connect(lambda: self._open_file_in_os(config.PLAN_DIR / "video_plan.html"))
+        btn_plan_csv = QPushButton("باز کردن video_plan.csv")
+        btn_plan_csv.clicked.connect(lambda: self._open_file_in_os(config.PLAN_DIR / "video_plan.csv"))
+        putil.addWidget(btn_plan_cleanup)
+        putil.addStretch(1)
+        putil.addWidget(btn_plan_html)
+        putil.addWidget(btn_plan_csv)
+        lay.addLayout(putil)
+
+    def _plan_log(self, text: str):
+        self.plan_log_box.appendPlainText(f"[{time.strftime('%H:%M:%S')}] {text}")
+
+    def _plan_browse(self):
+        d = QFileDialog.getExistingDirectory(self, "انتخاب پوشه آرشیو ویدئوها", self.txt_plan_root.text())
+        if d:
+            self.txt_plan_root.setText(d)
+
+    def _plan_start(self):
+        if self._planner_running:
+            return
+        root = self.txt_plan_root.text().strip()
+        if not root:
+            QMessageBox.information(self, "مسیر خالی", "لطفاً ابتدا پوشه ویدئوها را انتخاب کنید.")
+            return
+        if not Path(root).exists():
+            QMessageBox.warning(self, "مسیر نامعتبر", f"پوشه پیدا نشد:\n{root}")
+            return
+        if self.engine.is_running or self.audio_engine.is_running:
+            QMessageBox.warning(self, "قفل اجرا", "یک صف ویدئو یا صوتی هم‌اکنون در حال اجراست.")
+            return
+
+        follow_sc = self.chk_plan_shortcuts.isChecked()
+        workers = self.spn_plan_workers.value()
+        ev = threading.Event()
+        self._planner_stop_event = ev
+        self._planner_running = True
+        self.btn_plan_start.setEnabled(False)
+        self.btn_plan_stop.setEnabled(True)
+        self.plan_bar.setValue(0)
+        self.plan_bar.setFormat("در حال کشف فایل‌ها...")
+        self._plan_log(f"شروع تحلیل فاز ۱: {root} (follow_shortcuts={follow_sc}, workers={workers})")
+
+        def worker():
+            try:
+                res = analyze_video_library(
+                    Path(root),
+                    follow_shortcuts=follow_sc,
+                    workers=workers,
+                    stop_event=ev,
+                    on_progress=lambda i, n, nm: self.planner_bridge.progress.emit(i, n, nm),
+                    on_log=self.planner_bridge.log.emit,
+                    prevent_sleep=True,
+                )
+                self.planner_bridge.done.emit(res)
+            except Exception as e:
+                self.planner_bridge.error.emit(str(e))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _plan_stop(self):
+        if self._planner_stop_event is not None:
+            self._planner_stop_event.set()
+            self.btn_plan_stop.setEnabled(False)
+            self._plan_log("درخواست توقف ثبت شد — پس از اتمام تسک‌های جاری متوقف می‌شود.")
+
+    def _plan_on_progress(self, done: int, total: int, name: str):
+        pct = int(done / total * 100) if total else 0
+        self.plan_bar.setValue(pct)
+        self.plan_bar.setFormat(f"{done} از {total} (%p%) — {name[:48]}")
+
+    def _plan_on_done(self, res: dict):
+        self._planner_running = False
+        self._planner_stop_event = None
+        self.btn_plan_start.setEnabled(True)
+        self.btn_plan_stop.setEnabled(False)
+        if res.get("cancelled"):
+            self.plan_bar.setFormat("متوقف شد (فایل پلن قبلی دست‌نخورده ماند)")
+            self._plan_log(f"تحلیل متوقف شد پس از {res.get('analyzed', 0)}/{res.get('discovered', 0)} فایل.")
+            return
+        self.plan_bar.setValue(100)
+        self.plan_bar.setFormat("تکمیل شد")
+        self._plan_log(
+            f"✅ پلن ساخته شد: {res['analyzed']} ویدئو ({res['errors']} خطا) | "
+            f"{res['total_orig_gb']:.2f} → {res['total_est_gb']:.2f} GB "
+            f"(صرفه‌جویی تخمینی {res['est_saved_gb']:.2f} GB) در {res['elapsed_s']:.1f}s"
+        )
+        self._reload_video_plan()
+
+    def _plan_on_error(self, msg: str):
+        self._planner_running = False
+        self._planner_stop_event = None
+        self.btn_plan_start.setEnabled(True)
+        self.btn_plan_stop.setEnabled(False)
+        self.plan_bar.setFormat("خطا")
+        self._plan_log(f"✖ خطا در تحلیل: {msg}")
+        QMessageBox.warning(self, "خطا در اسکن و پلن‌ساز", msg)
+
+    def _reload_video_plan(self):
+        if not config.PLAN_JSON.exists():
+            return
+        self.videos = load_plan()
+        self.video_by_idx = {v["idx"]: v for v in self.videos}
+        self.state = load_state()
+        self.cmb_group_filter.blockSignals(True)
+        self.cmb_group_filter.clear()
+        self.cmb_group_filter.addItem("همه پوشه‌ها", "ALL")
+        for g in sorted({v["group"] for v in self.videos}):
+            self.cmb_group_filter.addItem(g, g)
+        self.cmb_group_filter.blockSignals(False)
+        self._populate_table()
+        self._refresh_kpis()
+        self._refresh_drives()
+        self._append_log(f"پلن جدید بارگذاری شد: {len(self.videos)} ویدئو از {config.PLAN_JSON}")
+
+    def _on_cleanup_temp(self):
+        roots = []
+        for raw in (self.txt_plan_root.text().strip(), self.txt_audio_root.text().strip()):
+            if raw and raw not in roots:
+                roots.append(raw)
+        preview = cleanup_temp_files(scan_roots=roots or None, dry_run=True)
+        if preview["skipped_locked"]:
+            QMessageBox.information(
+                self,
+                "قفل فعال",
+                "یک پردازش فعال (run.lock زنده) در جریان است، بنابراین فایل‌های موقت و قفل پاک‌سازی نشدند.",
+            )
+            return
+        n_files = len(preview["files_found"])
+        n_dirs = len(preview["dirs_found"])
+        if n_files == 0 and n_dirs == 0:
+            QMessageBox.information(self, "تمیز است", "هیچ فایل یا پوشه موقت قابل پاک‌سازی پیدا نشد.")
+            return
+        ans = QMessageBox.question(
+            self,
+            "تأیید پاک‌سازی فایل‌های موقت",
+            f"موارد پیدا‌شده:\n"
+            f"- فایل‌های موقت/قفل کهنه: {n_files}\n"
+            f"- پوشه‌های نمونه (_test_comparison / _profile_samples / thumb_* خالی): {n_dirs}\n"
+            f"- فضای آزادشونده: {preview['reclaimed_mb']:.2f} MB\n\n"
+            "پوشه _backup_originals و فایل‌های اصلی هرگز لمس نمی‌شوند.\n"
+            "حذف انجام شود؟",
+            QMessageBox.Yes | QMessageBox.No,
+            QMessageBox.No,
+        )
+        if ans != QMessageBox.Yes:
+            return
+        res = cleanup_temp_files(scan_roots=roots or None, dry_run=False)
+        msg = (
+            f"پاک‌سازی انجام شد: {len(res['deleted_files'])} فایل و {len(res['deleted_dirs'])} پوشه حذف شد "
+            f"(آزادشده: {res['reclaimed_mb']:.2f} MB)."
+        )
+        self._append_log(msg)
+        self._plan_log(msg)
+        QMessageBox.information(self, "پاک‌سازی کامل شد", msg)
 
     def _populate_table(self):
         self.table.setRowCount(len(self.videos))
@@ -1058,8 +1311,22 @@ class MainWindow(QMainWindow):
         self._open_file_in_os(config.REPORT_CSV)
 
     def closeEvent(self, event):
-        if not self.engine.is_running and not self.audio_engine.is_running:
+        if not self.engine.is_running and not self.audio_engine.is_running and not self._planner_running:
             event.accept()
+            return
+        if self._planner_running and not self.engine.is_running and not self.audio_engine.is_running:
+            ans = QMessageBox.question(
+                self,
+                "تحلیل ویدئوها در حال اجراست",
+                "تحلیل فاز ۱ متوقف و برنامه بسته شود؟ (فایل پلن قبلی دست‌نخورده می‌ماند)",
+                QMessageBox.Yes | QMessageBox.No,
+                QMessageBox.No,
+            )
+            if ans == QMessageBox.Yes:
+                self._plan_stop()
+                event.accept()
+            else:
+                event.ignore()
             return
         if self.audio_engine.is_running and not self.engine.is_running:
             QMessageBox.information(self, "پردازش صوتی در حال اجراست", "برای ایمنی فایل‌ها، لطفاً اول «توقف پس از فایل‌های جاری» را بزنید.")

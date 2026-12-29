@@ -286,6 +286,220 @@ class TestEngineAndMcp(unittest.TestCase):
         self.assertTrue(Path(rep["report_path"]).exists())
         self.assertEqual(rep["total_rows"], 2)
 
+    def test_windows_lnk_shortcut_discovery_and_exclusions(self):
+        import subprocess
+        import audio_engine
+        import planner
+
+        if sys.platform != "win32":
+            return
+
+        root = self.tmp / "sc_root"
+        ext_dir = self.tmp / "sc_external"
+        root.mkdir()
+        ext_dir.mkdir()
+        (root / "direct.mp4").write_bytes(b"v")
+        (root / "direct.mp3").write_bytes(b"a")
+        (ext_dir / "linked.mp4").write_bytes(b"v2")
+        (ext_dir / "linked.mp3").write_bytes(b"a2")
+
+        # Excluded folders must never appear in discovery
+        for ex_name in ("_backup_originals", "_test_comparison", "_profile_samples"):
+            d = root / ex_name
+            d.mkdir()
+            (d / "skip.mp4").write_bytes(b"x")
+            (d / "skip.mp3").write_bytes(b"x")
+
+        # Create real Windows .lnk pointing to ext_dir + duplicate .lnk to same dir
+        ps = (
+            "$sh = New-Object -ComObject WScript.Shell;"
+            f"$s1 = $sh.CreateShortcut('{root / 'ext - Shortcut.lnk'}'); $s1.TargetPath = '{ext_dir}'; $s1.Save();"
+            f"$s2 = $sh.CreateShortcut('{root / 'dup - Shortcut.lnk'}'); $s2.TargetPath = '{ext_dir}'; $s2.Save();"
+        )
+        subprocess.run(["powershell", "-NoProfile", "-Command", ps], check=True)
+
+        v_with = planner.discover_media_files(root, planner.VIDEO_EXTS, follow_shortcuts=True)
+        self.assertEqual(sorted(x["path"].name for x in v_with), ["direct.mp4", "linked.mp4"])
+        self.assertTrue(any(x["via_shortcut"] for x in v_with))
+
+        v_without = planner.discover_media_files(root, planner.VIDEO_EXTS, follow_shortcuts=False)
+        self.assertEqual([x["path"].name for x in v_without], ["direct.mp4"])
+
+        a_with = planner.discover_media_files(root, audio_engine.AUDIO_EXTS, follow_shortcuts=True)
+        self.assertEqual(sorted(x["path"].name for x in a_with), ["direct.mp3", "linked.mp3"])
+
+        # Audio scan with real ffprobe if available
+        ffmpeg_bin = shutil.which(self.config.FFMPEG) or (self.config.FFMPEG if Path(self.config.FFMPEG).exists() else None)
+        if ffmpeg_bin:
+            a_real_root = self.tmp / "a_lnk_root"
+            a_real_ext = self.tmp / "a_lnk_ext"
+            a_real_root.mkdir()
+            a_real_ext.mkdir()
+            subprocess.run(
+                [ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-y",
+                 "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
+                 "-ac", "2", "-ar", "44100", "-c:a", "libmp3lame", "-b:a", "128k",
+                 str(a_real_root / "local.mp3")],
+                check=True,
+            )
+            subprocess.run(
+                [ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-y",
+                 "-f", "lavfi", "-i", "sine=frequency=520:duration=2",
+                 "-ac", "2", "-ar", "44100", "-c:a", "libmp3lame", "-b:a", "128k",
+                 str(a_real_ext / "remote.mp3")],
+                check=True,
+            )
+            ps2 = (
+                "$sh = New-Object -ComObject WScript.Shell;"
+                f"$s = $sh.CreateShortcut('{a_real_root / 'linked.lnk'}'); $s.TargetPath = '{a_real_ext}'; $s.Save();"
+            )
+            subprocess.run(["powershell", "-NoProfile", "-Command", ps2], check=True)
+            res_on = self.mcp_server.scan_audio(str(a_real_root), follow_shortcuts=True)
+            self.assertEqual(res_on["total_files"], 2)
+            res_off = self.mcp_server.scan_audio(str(a_real_root), follow_shortcuts=False)
+            self.assertEqual(res_off["total_files"], 1)
+
+    def test_planner_pipeline_and_outputs(self):
+        import subprocess
+        import planner
+
+        ffmpeg_bin = shutil.which(self.config.FFMPEG) or (self.config.FFMPEG if Path(self.config.FFMPEG).exists() else None)
+        if not ffmpeg_bin:
+            return
+
+        vroot = self.tmp / "vid_src"
+        vroot.mkdir()
+        normal_mp4 = vroot / "normal_25s.mp4"
+        low_mp4 = vroot / "low_br_25s.mp4"
+        odd_mp4 = vroot / "odd_width.mkv"
+
+        # 25s flat bright slide-like video with audio (exercises 3x5s sample, sheet, reel, metrics)
+        subprocess.run(
+            [ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-y",
+             "-f", "lavfi", "-i", "color=c=white:s=640x360:r=24:d=25",
+             "-f", "lavfi", "-i", "sine=frequency=440:duration=25",
+             "-c:v", "libx264", "-preset", "ultrafast", "-b:v", "900k",
+             "-c:a", "aac", "-b:a", "128k", "-shortest", str(normal_mp4)],
+            check=True,
+        )
+        # 25s very low-bitrate video (exercises COPY_VIDEO rule)
+        subprocess.run(
+            [ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-y",
+             "-f", "lavfi", "-i", "color=c=black:s=320x180:r=20:d=25",
+             "-f", "lavfi", "-i", "sine=frequency=330:duration=25",
+             "-c:v", "libx264", "-preset", "ultrafast", "-b:v", "120k", "-maxrate", "180k", "-bufsize", "360k",
+             "-c:a", "aac", "-b:a", "128k", "-shortest", str(low_mp4)],
+            check=True,
+        )
+        # Odd-width video (tests preview reel even-dimension filter fix)
+        subprocess.run(
+            [ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-y",
+             "-f", "lavfi", "-i", "color=c=gray:s=321x240:r=20:d=22",
+             "-c:v", "libx264", "-pix_fmt", "yuv444p", "-preset", "ultrafast", "-crf", "28",
+             str(odd_mp4)],
+            check=True,
+        )
+
+        # Idle MCP planner endpoints
+        ps0 = self.mcp_server.get_plan_status()
+        self.assertFalse(ps0["running"])
+        self.assertFalse(self.mcp_server.stop_plan_scan()["ok"])
+        with self.assertRaises(FileNotFoundError):
+            self.mcp_server.plan_videos(str(self.tmp / "missing_dir"))
+
+        res = planner.analyze_video_library(vroot, follow_shortcuts=True, workers=2, prevent_sleep=False)
+        self.assertFalse(res["cancelled"])
+        self.assertEqual(res["discovered"], 3)
+        self.assertEqual(res["analyzed"], 3)
+        self.assertEqual(res["errors"], 0)
+
+        plan_json = Path(res["plan_json"])
+        plan_csv = Path(res["plan_csv"])
+        plan_html = Path(res["plan_html"])
+        self.assertTrue(plan_json.exists())
+        self.assertTrue(plan_csv.exists())
+        self.assertTrue(plan_html.exists())
+        self.assertIn("گزارش برنامه فشرده‌سازی", plan_html.read_text(encoding="utf-8"))
+
+        data = json.loads(plan_json.read_text(encoding="utf-8"))["videos"]
+        by_name = {v["name"]: v for v in data}
+
+        for v in data:
+            self.assertTrue((self.plan_dir / v["thumb"]).exists())
+            self.assertTrue((self.plan_dir / v["clip"]).exists())
+            self.assertGreaterEqual(v["flat_ratio"], 0.0)
+            self.assertLessEqual(v["flat_ratio"], 1.0)
+            self.assertGreaterEqual(v["white_ratio"], 0.0)
+            self.assertLessEqual(v["white_ratio"], 1.0)
+            self.assertGreaterEqual(v["edge_ratio"], 0.0)
+            self.assertLessEqual(v["edge_ratio"], 1.0)
+
+        # Low-bitrate source must be COPY_VIDEO (or SKIP if audio also tiny)
+        self.assertIn(by_name["low_br_25s.mp4"]["preset"], ("COPY_VIDEO", "SKIP"))
+        # Solid white frame should report high white_ratio & flat_ratio
+        self.assertGreater(by_name["normal_25s.mp4"]["white_ratio"], 0.8)
+        self.assertGreater(by_name["normal_25s.mp4"]["flat_ratio"], 0.8)
+
+    def test_cleanup_temp_files_safety(self):
+        scan_root = self.tmp / "archive"
+        backup_dir = scan_root / "_backup_originals"
+        comp_dir = scan_root / "_test_comparison"
+        prof_dir = scan_root / "_profile_samples"
+        for d in (backup_dir, comp_dir, prof_dir):
+            d.mkdir(parents=True)
+        orig_media = scan_root / "keep.mp4"
+        backup_file = backup_dir / "keep_orig.mp4"
+        comp_file = comp_dir / "sample.mp4"
+        prof_file = prof_dir / "pair.mp4"
+        for f in (orig_media, backup_file, comp_file, prof_file):
+            f.write_bytes(b"0" * 1024)
+
+        stale_tmp = self.staging_dir / "v001.tmp.mp4"
+        stale_tmp2 = self.staging_dir / "state.123.tmp"
+        keep_in_staging = self.staging_dir / "notes.txt"
+        empty_thumb = self.staging_dir / "thumb_1"
+        empty_thumb.mkdir()
+        stale_tmp.write_bytes(b"x" * 2048)
+        stale_tmp2.write_bytes(b"y" * 512)
+        keep_in_staging.write_bytes(b"keep")
+
+        # Live PID lock must protect staging and lock file
+        self.config.LOCK_FILE.write_text(json.dumps({"pid": os.getpid(), "started_at": 0}), encoding="utf-8")
+        locked_res = self.mcp_server.cleanup_temp_files(scan_roots=[str(scan_root)], dry_run=False)
+        self.assertTrue(locked_res["skipped_locked"])
+        self.assertTrue(self.config.LOCK_FILE.exists())
+        self.assertTrue(stale_tmp.exists())
+
+        # Re-create sample dirs removed above and replace lock with dead PID
+        comp_dir.mkdir(parents=True, exist_ok=True)
+        prof_dir.mkdir(parents=True, exist_ok=True)
+        comp_file.write_bytes(b"0" * 1024)
+        prof_file.write_bytes(b"0" * 1024)
+        self.config.LOCK_FILE.write_text(json.dumps({"pid": 999999, "started_at": 0}), encoding="utf-8")
+
+        dry = self.mcp_server.cleanup_temp_files(scan_roots=[str(scan_root)], dry_run=True)
+        self.assertTrue(dry["dry_run"])
+        self.assertFalse(dry["skipped_locked"])
+        self.assertEqual(len(dry["deleted_files"]), 0)
+        self.assertEqual(len(dry["deleted_dirs"]), 0)
+        self.assertGreaterEqual(len(dry["files_found"]), 3)
+        self.assertGreaterEqual(len(dry["dirs_found"]), 3)
+        self.assertTrue(stale_tmp.exists())
+        self.assertTrue(comp_dir.exists())
+
+        real = self.mcp_server.cleanup_temp_files(scan_roots=[str(scan_root)], dry_run=False)
+        self.assertFalse(real["dry_run"])
+        self.assertFalse(stale_tmp.exists())
+        self.assertFalse(stale_tmp2.exists())
+        self.assertFalse(self.config.LOCK_FILE.exists())
+        self.assertFalse(empty_thumb.exists())
+        self.assertFalse(comp_dir.exists())
+        self.assertFalse(prof_dir.exists())
+        # Safety invariants: NEVER delete backups, originals, or non-tmp files
+        self.assertTrue(orig_media.exists())
+        self.assertTrue(backup_file.exists())
+        self.assertTrue(keep_in_staging.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -20,15 +20,16 @@ Bulk re-encoding educational archives with naive presets commonly causes three f
 ## Scope
 
 **In scope (implemented):**
-- Executing, monitoring, pausing, resuming, stopping, and overriding a pre-built per-video compression plan (`video_plan.json`).
-- Scanning standalone audio-only folders recursively (`ffprobe`, auto-skipping `<= 72 kbps` and any file with a video stream) and parallel batch compression to `MP3 64 kbps mono 44.1 kHz` with metadata preserved (no audio filters/denoising).
-- Native RTL Persian desktop GUI (`main_gui.py` + `Start Video Compressor.bat`) with separate Video and Audio tabs.
-- `stdio` MCP server (`mcp_server.py`) with 19 tools (12 video + 7 audio) mirroring the GUI's inspection, scanning, override, and queue-control actions.
+- Phase 1 video planning (`planner.py`): recursive folder scanning + Windows `.lnk` shortcut following (deduplicated), real `3×5s` `libx265 CRF 28` sample encodes, 6-frame contact sheets (`thumbs/vXXX.jpg`), 15s preview reels (`clips/vXXX_reel.mp4`), pure-Python visual frame metrics (`flat_ratio`, `white_ratio`, `edge_ratio`) for initial `PENDING_REVIEW` drafts (no folder hardcoding), post-profile `< 20%` savings `COPY_VIDEO` downgrade, and atomic `video_plan.{json,csv,html}` generation.
+- Executing, monitoring, pausing, resuming, stopping, and overriding a per-video compression plan (`video_plan.json`).
+- Scanning standalone audio-only folders recursively (also following Windows `.lnk` shortcuts, auto-skipping `<= 72 kbps` and any file with a video stream) and parallel batch compression to `MP3 64 kbps mono 44.1 kHz` with metadata preserved (no audio filters/denoising).
+- Safe temp/staging cleanup (`cleanup_temp_files` with `dry_run` preview) removing only stale `*.tmp` / `*.tmp.*` in staging, empty `thumb_*` dirs, dead `run.lock`, and `_test_comparison` / `_profile_samples` folders under caller-supplied roots (never `_backup_originals/` or original media).
+- Native RTL Persian desktop GUI (`main_gui.py` + `Start Video Compressor.bat`) with three tabs: Video, Audio, and Video Planner.
+- `stdio` MCP server (`mcp_server.py`) with 23 tools (12 video + 7 audio + 4 planner/cleanup) mirroring the GUI's planning, inspection, scanning, override, cleanup, and queue-control actions.
 - Safe 6-gate verification and atomic replacement (or backup retention) in `engine.py` and `audio_engine.py`.
 
 **Out of scope (not implemented in this repository):**
-- Generating `video_plan.json`, extracting contact sheets/preview clips, or automated visual classification of raw folders.
-- Following Windows `.lnk` shortcuts during folder scans.
+- Audio `L-R` stereo diff / `LUFS` / `SNR` analyzer (omitted because the app applies no denoising, EQ, or loudness normalization).
 - Audio denoising, EQ, loudness normalization, or alternative audio codecs/bitrates.
 - Hardware GPU encoding (`NVENC`), multi-file parallel video encoding, remote servers, or cloud storage integration.
 
@@ -52,10 +53,21 @@ Bulk re-encoding educational archives with naive presets commonly causes three f
 4. Each file passes staging disk check, size reduction check, stream check (`mp3`, `1ch`, `44100 Hz`), full decode with no hard errors, decoded duration match (`<= 2.5 s`), and **SHA-256** verified atomic replacement (converting non-`.mp3` extensions such as `.aac` to `.mp3` before unlinking the original, or moving originals to `_backup_originals/` in backup mode).
 5. Supports instant pause/resume, graceful stop after in-flight files complete, persistent `audio_state.json`, and `audio_report.csv` export.
 
+### Video Planner workflow
+1. Pick a root archive folder (optionally following Windows `.lnk` shortcuts up to depth 2, deduplicated by lowercase resolved path; `_backup_originals`, `_test_comparison`, and `_profile_samples` are excluded).
+2. For each unique video, `planner.py` probes metadata, builds a 3×2 contact sheet (`1440×540` JPEG at `10%–85%`), computes pure-Python `160×90` pixel metrics (`flat_ratio`, `edge_ratio`, `white_ratio` at `20%, 50%, 80%`), runs real `3×5s` `libx265 CRF 28` sample encodes (`aq-mode=2:no-sao=1`, `fps=min(10, src_fps)`), and creates a 15s preview reel (`3×5s` concat with audio when present).
+3. Draft presets are marked `PENDING_REVIEW` using only per-video technical safety and pixel thresholds (no folder-name hardcoding). Low-bitrate sources (`<= 320 kbps`), small HEVC (`<= 650 kbps`), or videos where estimated encoded bitrate is `>= 80%` of source auto-downgrade to `COPY_VIDEO` (or `SKIP` when audio savings are also negligible).
+4. Writes `video_plan.json`, `video_plan.csv`, and interactive RTL Persian `video_plan.html` atomically when not cancelled, and reloads Tab 1 automatically in the GUI.
+
+### Safe temp cleanup workflow
+- `cleanup_temp_files(scan_roots=None, dry_run=True)` previews reclaimable files/dirs before deletion.
+- Skips staging and lock cleanup whenever `run.lock` points to any live PID (including the current process).
+- Removes only `*.tmp` / `*.tmp.*` files and empty `thumb_*` subdirs inside `staging_dir`, dead `run.lock`, and `_test_comparison` / `_profile_samples` folders under `scan_roots`. Never touches `_backup_originals/` or original media files.
+
 ### MCP workflow
 MCP clients connect to `mcp_server.py` over `stdio` and can:
-- Read live video/audio state and analytics (`get_status`, `list_videos`, `get_video`, `get_summary`, `get_logs`, `export_report`, `get_audio_status`, `list_audio_files`, `export_audio_report`).
-- Scan standalone audio folders and adjust unfinished video items (`scan_audio`, `set_video_preset`, `retry_video`).
+- Read live video/audio/planner state and analytics (`get_status`, `list_videos`, `get_video`, `get_summary`, `get_logs`, `export_report`, `get_audio_status`, `list_audio_files`, `export_audio_report`, `get_plan_status`).
+- Plan archives, scan standalone audio folders, adjust unfinished video items, and clean stale temp files (`plan_videos`, `stop_plan_scan`, `scan_audio`, `set_video_preset`, `retry_video`, `cleanup_temp_files`).
 - Control video and audio queues (`start_queue`, `toggle_pause`, `stop_after_current`, `cancel_current`, `start_audio_batch`, `toggle_audio_pause`, `stop_audio_batch`).
 
 ## Observable rules and constraints
@@ -83,11 +95,11 @@ MCP clients connect to `mcp_server.py` over `stdio` and can:
 
 ## Limitations and current gaps
 
-- Requires an externally created `video_plan.json`; the app warns cleanly if the file is missing rather than crashing, but cannot scan folders itself.
+- GUI warns cleanly if `video_plan.json` is not yet created and provides the Video Planner tab to generate it directly; automated drafts remain `PENDING_REVIEW` because subtle faint-text legibility still benefits from human review via the contact sheet and 15s reel.
 - GUI labels, tooltips, and engine log messages are currently Persian-only (RTL); MCP tool descriptions and return keys are English.
 - Remaining-time estimates in KPI cards and `get_status`/`get_summary` come from static `est_encode_min` values stored in `video_plan.json`, not dynamically extrapolated from live runs.
 - `get_logs()` returns only the in-memory ring buffer (up to 300 lines) of the current MCP server process, not historical GUI logs.
-- Test coverage (`tests/test_mcp_and_engine.py`) covers video command building, queue selection/ordering, audio command generation, isolated real `ffmpeg` audio scan/skip/batch compression (when `ffmpeg` is available), and MCP tool flows; it does not run automated video `ffmpeg` encoding or GUI widget tests.
+- Test coverage (`tests/test_mcp_and_engine.py`) covers 7 isolated unit/integration tests: video command building, queue selection/ordering, audio command generation, real `ffmpeg` audio scan/skip/batch compression, real `ffmpeg` Phase 1 planner pipeline (including odd-width preview reel and `COPY_VIDEO` downgrade), Windows `.lnk` shortcut discovery & exclusions, `cleanup_temp_files` safety invariants, and MCP tool flows; GUI widget interactions are not automatically tested.
 
 ## Future work
 

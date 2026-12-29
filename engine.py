@@ -240,6 +240,140 @@ def _release_lock(lock_path: Optional[Path] = None) -> None:
         pass
 
 
+CLEANUP_ALLOWED_DIRS = {"_test_comparison", "_profile_samples"}
+
+
+def _is_lock_pid_alive(lock_path: Path) -> bool:
+    if not lock_path.exists():
+        return False
+    try:
+        info = json.loads(lock_path.read_text(encoding="utf-8"))
+        pid = int(info.get("pid") or 0)
+        return pid > 0 and psutil.pid_exists(pid)
+    except Exception:
+        return False
+
+
+def _is_tmp_artifact(name: str) -> bool:
+    low = name.lower()
+    return low.endswith(".tmp") or ".tmp." in low
+
+
+def _dir_size_bytes(path: Path) -> int:
+    total = 0
+    for p in path.rglob("*"):
+        if p.is_file():
+            try:
+                total += p.stat().st_size
+            except OSError:
+                pass
+    return total
+
+
+def cleanup_temp_files(
+    scan_roots: Optional[List[str]] = None,
+    dry_run: bool = True,
+) -> dict:
+    """Safely find and optionally remove stale temp/staging files and sample folders.
+
+    Never deletes _backup_originals/ or original media files. Skips staging and lock
+    cleanup whenever run.lock points to any live PID (including the current process).
+    """
+    staging = config.STAGING_DIR
+    lock_path = config.LOCK_FILE
+    lock_alive = _is_lock_pid_alive(lock_path)
+
+    files_found: List[str] = []
+    dirs_found: List[str] = []
+    deleted_files: List[str] = []
+    deleted_dirs: List[str] = []
+    reclaimed_bytes = 0
+
+    if not lock_alive:
+        if lock_path.exists():
+            files_found.append(str(lock_path))
+            try:
+                reclaimed_bytes += lock_path.stat().st_size
+            except OSError:
+                pass
+        if staging.exists() and staging.is_dir():
+            for p in sorted(staging.rglob("*")):
+                if p.is_file() and _is_tmp_artifact(p.name):
+                    files_found.append(str(p))
+                    try:
+                        reclaimed_bytes += p.stat().st_size
+                    except OSError:
+                        pass
+            for d in sorted(staging.iterdir()):
+                if d.is_dir() and d.name.startswith("thumb_"):
+                    try:
+                        if not any(d.iterdir()):
+                            dirs_found.append(str(d))
+                    except OSError:
+                        pass
+
+    if scan_roots:
+        seen_dirs = set()
+        for raw in scan_roots:
+            if not raw:
+                continue
+            root = Path(raw)
+            if not root.exists() or not root.is_dir():
+                continue
+            for cur, subdirs, _files in os.walk(root):
+                # Never descend into backups or delete them
+                subdirs[:] = [s for s in subdirs if s != "_backup_originals"]
+                matched = [s for s in subdirs if s in CLEANUP_ALLOWED_DIRS]
+                for name in matched:
+                    subdirs.remove(name)
+                    target = Path(cur) / name
+                    key = str(target.resolve()).lower()
+                    if key in seen_dirs:
+                        continue
+                    seen_dirs.add(key)
+                    dirs_found.append(str(target))
+                    reclaimed_bytes += _dir_size_bytes(target)
+
+    if not dry_run:
+        for f_str in files_found:
+            fp = Path(f_str)
+            try:
+                if fp.exists():
+                    fp.unlink()
+                    deleted_files.append(f_str)
+            except OSError:
+                pass
+        for d_str in dirs_found:
+            dp = Path(d_str)
+            try:
+                if dp.exists() and dp.is_dir():
+                    if dp.name.startswith("thumb_") and dp.parent == staging:
+                        dp.rmdir()
+                    elif dp.name in CLEANUP_ALLOWED_DIRS:
+                        shutil.rmtree(dp)
+                    else:
+                        continue
+                    deleted_dirs.append(d_str)
+            except OSError:
+                pass
+        if not lock_alive and staging.exists():
+            try:
+                if not any(staging.iterdir()):
+                    staging.rmdir()
+            except OSError:
+                pass
+
+    return {
+        "dry_run": bool(dry_run),
+        "files_found": files_found,
+        "dirs_found": dirs_found,
+        "deleted_files": deleted_files,
+        "deleted_dirs": deleted_dirs,
+        "reclaimed_mb": round(reclaimed_bytes / 1048576.0, 2),
+        "skipped_locked": lock_alive,
+    }
+
+
 def effective_preset(video: dict, state: dict) -> str:
     return state["preset_overrides"].get(str(video["idx"]), video["preset"])
 

@@ -37,6 +37,7 @@ from engine import (
     set_prevent_sleep,
     sha256_file,
 )
+from planner import discover_media_files
 
 AUDIO_EXTS = {".mp3", ".aac", ".m4a", ".wav", ".flac", ".ogg", ".opus", ".wma"}
 EXCLUDED_DIRS = {"_backup_originals", "_test_comparison", "_profile_samples"}
@@ -163,26 +164,28 @@ def scan_audio_folder(
     root_dir: Path,
     existing_state: Optional[dict] = None,
     on_progress: Optional[Callable[[int, int, str], None]] = None,
+    follow_shortcuts: bool = True,
 ) -> dict:
-    """Recursively scan root_dir for standalone audio-only files and classify them."""
+    """Recursively scan root_dir (optionally following Windows .lnk) for standalone audio files."""
     root = Path(root_dir).resolve()
     if not root.exists() or not root.is_dir():
         raise FileNotFoundError(f"Audio root directory not found: {root}")
 
-    candidates: List[Path] = []
-    for p in sorted(root.rglob("*")):
-        if not p.is_file() or p.suffix.lower() not in AUDIO_EXTS:
-            continue
-        if any(part in EXCLUDED_DIRS for part in p.relative_to(root).parts):
-            continue
-        candidates.append(p)
+    discovered = discover_media_files(root, AUDIO_EXTS, follow_shortcuts=follow_shortcuts)
 
     prev_items = (existing_state or {}).get("items", {})
     new_items: Dict[str, dict] = {}
-    total = len(candidates)
+    total = len(discovered)
 
-    for i, p in enumerate(candidates, start=1):
-        rel = str(p.relative_to(root))
+    for i, item in enumerate(discovered, start=1):
+        p = item["path"]
+        if item["via_shortcut"]:
+            rel = f"{item['group']}{os.sep}{p.name}"
+        else:
+            try:
+                rel = str(p.relative_to(root))
+            except ValueError:
+                rel = f"{item['group']}{os.sep}{p.name}"
         if on_progress:
             on_progress(i, total, rel)
         key = _item_key(p)

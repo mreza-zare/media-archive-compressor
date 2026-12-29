@@ -21,8 +21,10 @@ from engine import (
     VALID_PRESETS,
     CompressionEngine,
     RunOptions,
+    _is_other_run_locked,
     build_ffmpeg_command,
     build_queue,
+    cleanup_temp_files as _cleanup_temp_files,
     effective_preset,
     export_csv,
     get_drive_free_gb,
@@ -31,6 +33,7 @@ from engine import (
     load_state,
     save_state,
 )
+from planner import analyze_video_library
 
 mcp = FastMCP(
     "media-archive-compressor",
@@ -454,14 +457,14 @@ def export_report() -> dict:
 
 
 @mcp.tool()
-def scan_audio(root_dir: str) -> dict:
-    """Recursively scan root_dir for standalone audio-only files (skips <= 72 kbps and video files)."""
+def scan_audio(root_dir: str, follow_shortcuts: bool = True) -> dict:
+    """Recursively scan root_dir (optionally following Windows .lnk) for standalone audio-only files."""
     if _audio_engine.is_running:
         return {"ok": False, "reason": "Audio batch is currently running."}
     existing = load_audio_state()
-    state = scan_audio_folder(Path(root_dir), existing_state=existing)
+    state = scan_audio_folder(Path(root_dir), existing_state=existing, follow_shortcuts=follow_shortcuts)
     summary = summarize_audio_state(state)
-    _log(f"Audio scan complete: {summary['total_files']} files in {summary['root_dir']}")
+    _log(f"Audio scan complete: {summary['total_files']} files in {summary['root_dir']} (follow_shortcuts={follow_shortcuts})")
     return {"ok": True, **summary}
 
 
@@ -560,6 +563,103 @@ def export_audio_report() -> dict:
     state = _audio_snapshot()
     out = export_audio_csv(state)
     return {"report_path": str(out), "total_rows": len(state.get("items", {}))}
+
+
+_plan_running = False
+_plan_done = 0
+_plan_total = 0
+_plan_current = ""
+_plan_last_summary: Optional[Dict[str, Any]] = None
+_plan_last_error: Optional[str] = None
+_plan_stop_event: Optional[threading.Event] = None
+
+
+def _on_plan_progress(done: int, total: int, name: str) -> None:
+    global _plan_done, _plan_total, _plan_current
+    with _lock:
+        _plan_done = done
+        _plan_total = total
+        _plan_current = name
+
+
+@mcp.tool()
+def plan_videos(root_dir: str, follow_shortcuts: bool = True, workers: int = 2) -> dict:
+    """Start Phase 1 video discovery (.lnk aware), 3x5s x265 probing, contact sheets, 15s reels, and plan generation."""
+    global _plan_running, _plan_done, _plan_total, _plan_current, _plan_last_summary, _plan_last_error, _plan_stop_event
+    root = Path(root_dir)
+    if not root.exists() or not root.is_dir():
+        raise FileNotFoundError(f"Directory not found: {root}")
+    with _lock:
+        if _plan_running or _engine.is_running or _audio_engine.is_running:
+            return {"started": False, "reason": "Another video/audio/planner job is already running in this MCP session."}
+        if _is_other_run_locked(config.LOCK_FILE):
+            return {"started": False, "reason": "Another GUI or MCP run currently holds run.lock."}
+        ev = threading.Event()
+        _plan_running = True
+        _plan_done = 0
+        _plan_total = 0
+        _plan_current = ""
+        _plan_last_error = None
+        _plan_stop_event = ev
+
+    def _run_plan() -> None:
+        global _plan_running, _plan_last_summary, _plan_last_error, _plan_stop_event
+        try:
+            res = analyze_video_library(
+                root,
+                follow_shortcuts=follow_shortcuts,
+                workers=max(1, min(4, int(workers))),
+                stop_event=ev,
+                on_progress=_on_plan_progress,
+                on_log=_log,
+                prevent_sleep=True,
+            )
+            with _lock:
+                _plan_last_summary = dict(res)
+        except Exception as e:
+            with _lock:
+                _plan_last_error = str(e)
+            _log(f"Planner failed: {e}")
+        finally:
+            with _lock:
+                _plan_running = False
+                _plan_stop_event = None
+
+    threading.Thread(target=_run_plan, daemon=True).start()
+    return {"started": True, "root_dir": str(root.resolve()), "follow_shortcuts": follow_shortcuts, "workers": max(1, min(4, int(workers)))}
+
+
+@mcp.tool()
+def get_plan_status() -> dict:
+    """Return live Phase 1 planner scan progress, last summary, and last error."""
+    with _lock:
+        return {
+            "running": _plan_running,
+            "done": _plan_done,
+            "total": _plan_total,
+            "current_file": _plan_current,
+            "last_summary": dict(_plan_last_summary) if _plan_last_summary else None,
+            "last_error": _plan_last_error,
+        }
+
+
+@mcp.tool()
+def stop_plan_scan() -> dict:
+    """Signal an active Phase 1 planner scan to stop cleanly without overwriting existing plan files."""
+    with _lock:
+        ev = _plan_stop_event
+        running = _plan_running
+    if not running or ev is None:
+        return {"ok": False, "reason": "No active planner scan running."}
+    ev.set()
+    _log("Planner stop requested via MCP.")
+    return {"ok": True, "stopping": True}
+
+
+@mcp.tool()
+def cleanup_temp_files(scan_roots: Optional[List[str]] = None, dry_run: bool = True) -> dict:
+    """Safely find/remove stale staging *.tmp files, dead run.lock, and _test_comparison/_profile_samples dirs."""
+    return _cleanup_temp_files(scan_roots=scan_roots, dry_run=dry_run)
 
 
 if __name__ == "__main__":

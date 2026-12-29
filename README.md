@@ -1,9 +1,9 @@
 # Media Archive Compressor
 
-A safe, resumable desktop GUI and MCP server for compressing large lecture/workshop archives: **video archives** (keeping small or faint whiteboard/screen-share text readable and speaker audio clear) and **standalone audio archives** (batch `MP3 64 kbps mono 44.1 kHz` with metadata preserved and automatic skipping of already small files `<= 72 kbps`).
+A safe, resumable desktop GUI and MCP server for planning and compressing large lecture/workshop archives: **Phase 1 video planning** (recursive + Windows `.lnk` discovery, real `3×5s` `libx265` probing, 6-frame contact sheets, 15s preview reels, and interactive HTML reports), **video compression** (keeping small or faint whiteboard/screen-share text readable and speaker audio clear), and **standalone audio compression** (batch `MP3 64 kbps mono 44.1 kHz` with metadata preserved and automatic skipping of already small files `<= 72 kbps`).
 
-- **Desktop GUI (`main_gui.py`):** Native RTL Persian PyQt5 dashboard with two tabs — **Video** (live progress, instant OS-level pause/resume, graceful stop, per-video preset overrides, drive free-space monitor) and **Audio** (folder scan, auto-skip `<= 72 kbps`, parallel `MP3 64k mono` batching).
-- **MCP Server (`mcp_server.py`):** Clean 19-tool `FastMCP` (`stdio`) server for inspecting plans, adjusting presets, scanning/compressing standalone audio, starting/pausing/stopping queues, checking live progress/logs, and exporting CSV reports from any MCP client.
+- **Desktop GUI (`main_gui.py`):** Native RTL Persian PyQt5 dashboard with three tabs — **Video** (live progress, instant OS-level pause/resume, graceful stop, per-video preset overrides, drive free-space monitor), **Audio** (folder + `.lnk` scan, auto-skip `<= 72 kbps`, parallel `MP3 64k mono` batching), and **Video Planner** (`.lnk`-aware discovery, `3×5s` sample encoding, thumbnails, 15s clips, `video_plan.{json,csv,html}`, and safe temp cleanup).
+- **MCP Server (`mcp_server.py`):** Clean 23-tool `FastMCP` (`stdio`) server for planning archives, inspecting plans, adjusting presets, scanning/compressing standalone audio, starting/pausing/stopping queues, checking live progress/logs, cleaning stale temp files, and exporting CSV reports from any MCP client.
 - **6-Gate Safety Engine (`engine.py` & `audio_engine.py`):** Encodes to staging first and never overwrites or deletes an original until every check passes (disk space → encode → smaller size → stream/resolution/duration match → full decode with zero errors → SHA-256 copy check + atomic swap).
 
 ---
@@ -124,13 +124,10 @@ Run directly or double-click `Start Video Compressor.bat` on Windows:
 python main_gui.py
 ```
 
-Controls available:
-- **Start / Resume**, **Instant Pause (Suspend)**, **Stop After Current File**, **Cancel Current File**
-- Queue scope: `PHASE2` (`COPY_VIDEO` only), `ALL_PENDING`, filtered `GROUP`, or `SELECTED` table rows
-- Ordering: `FAST_FIRST`, `SAVINGS_FIRST`, or `INDEX`
-- Original handling: replace after full verification + SHA-256, or keep originals in `_backup_originals/`
-- Low CPU priority mode & prevent system sleep
-- Per-row preset dropdown, status/folder/preset filters, context menu (preview clip, thumbnail, open folder, retry, skip), live log panel, and CSV export
+Controls available across three tabs:
+- **Video tab:** Start / Resume, Instant Pause (Suspend), Stop After Current File, Cancel Current File; queue scope (`PHASE2`, `ALL_PENDING`, `GROUP`, `SELECTED`); ordering (`FAST_FIRST`, `SAVINGS_FIRST`, `INDEX`); backup retention (`_backup_originals/`); low CPU priority & prevent sleep; per-row preset dropdown, filters, context menu, live log panel, CSV export, and safe temp cleanup button.
+- **Audio tab:** Folder picker with Windows `.lnk` shortcut toggle, `ffprobe` scan with auto-skip `<= 72 kbps`, parallel `MP3 64k mono 44.1 kHz` batching (`1–8` workers), instant pause/resume, graceful stop, backup toggle, and CSV export.
+- **Video Planner tab:** Root folder picker with Windows `.lnk` shortcut toggle, parallel workers (`1–4`), stop button, real `3×5s` `libx265 CRF 28` probing, 6-frame contact sheet (`thumbs/vXXX.jpg`), 15s preview reel (`clips/vXXX_reel.mp4`), pure-Python pixel-metric draft (`PENDING_REVIEW`, no folder hardcoding), automatic `< 20%` savings `COPY_VIDEO` downgrade, `video_plan.{json,csv,html}` export, auto-reload into the Video tab, and dry-run-confirmed temp cleanup (`_backup_originals/` and original media are never touched).
 
 ### MCP Server
 
@@ -159,7 +156,7 @@ Example MCP client configuration:
 }
 ```
 
-#### Available MCP Tools (19)
+#### Available MCP Tools (23)
 
 **Video (12):**
 
@@ -182,13 +179,22 @@ Example MCP client configuration:
 
 | Tool | Purpose |
 | --- | --- |
-| `scan_audio(root_dir)` | Recursively scan standalone audio-only files (`ffprobe`); auto-skips `<= 72 kbps` and files with video streams |
+| `scan_audio(root_dir, follow_shortcuts)` | Recursively scan standalone audio-only files (optionally following Windows `.lnk`); auto-skips `<= 72 kbps` and video streams |
 | `get_audio_status()` | Return audio queue state, counts, savings, and last run summary |
 | `list_audio_files(status, limit, offset)` | Browse scanned audio files with codec, channels, bitrate, status, and savings |
 | `start_audio_batch(workers, keep_backup, low_priority, prevent_sleep)` | Start parallel `MP3 64k mono 44.1 kHz` compression (metadata preserved, no filters, decode + duration + SHA-256 verified) |
 | `toggle_audio_pause()` | Instantly suspend or resume all active audio `ffmpeg` workers |
 | `stop_audio_batch()` | Gracefully stop launching new audio files (in-flight files finish and verify safely) |
 | `export_audio_report()` | Write and return path to `audio_report.csv` |
+
+**Video Planner & Safe Cleanup (4):**
+
+| Tool | Purpose |
+| --- | --- |
+| `plan_videos(root_dir, follow_shortcuts, workers)` | Start background Phase 1 scan (`.lnk` aware, `3×5s` `libx265 CRF 28` sample, 6-frame sheet, 15s reel, pixel metrics, `video_plan.{json,csv,html}`) |
+| `get_plan_status()` | Return live Phase 1 planner progress (`running`, `done`, `total`, `current_file`), last summary, and last error |
+| `stop_plan_scan()` | Signal an active planner scan to stop cleanly without overwriting existing plan files |
+| `cleanup_temp_files(scan_roots, dry_run)` | Find/remove stale staging `*.tmp` files, dead `run.lock`, empty `thumb_*` dirs, and `_test_comparison` / `_profile_samples` folders (never `_backup_originals/` or originals) |
 
 ---
 
@@ -206,8 +212,8 @@ Tests run inside an isolated temporary directory and never modify real media fil
 
 این ابزار برای فشرده‌سازی ایمن و قابل توقف/ادامه آرشیوهای ویدئویی آموزشی ساخته شده است؛ رزولوشن کامل اصلی حفظ می‌شود، برای وایت‌بورد کم‌رنگ و گفت‌وگوی نزدیک حداقل `15fps` و برای اشتراک صفحه و دوربین اتاق `10fps` اعمال می‌شود و صدای ویدئوها به `AAC 96k` مونو (یا `copy` در صورت کم‌حجم بودن) تبدیل می‌گردد. هر فایل پیش از جایگزینی **۶ مرحله کنترل سلامت** (فضای دیسک، انکود موقت، کاهش واقعی حجم، تطابق استریم و مدت‌زمان، دیکود کامل و تأیید **SHA-256**) را طی می‌کند.
 
-- اجرای رابط گرافیکی: `python main_gui.py` یا `Start Video Compressor.bat` (شامل تب ویدئوها و تب فایل‌های صوتی `MP3 64k Mono` با اسکن و رد کردن خودکار `≤ 72 kbps`)
-- اجرای سرور MCP (با ۱۹ ابزار کامل: ۱۲ ابزار ویدئو + ۷ ابزار صوتی): `python mcp_server.py`
+- اجرای رابط گرافیکی: `python main_gui.py` یا `Start Video Compressor.bat` (۳ تب: فشرده‌سازی ویدئوها، فشرده‌سازی صوتی `MP3 64k Mono` با رد خودکار `≤ 72 kbps`، و اسکن و پلن‌ساز ویدئو با پشتیبانی از شورتکات‌های `.lnk`، تست واقعی `3×5s`، تصویر ۶ فریمی، کلیپ ۱۵ ثانیه‌ای، تولید `video_plan.{json,csv,html}` و پاک‌سازی ایمن فایل‌های موقت)
+- اجرای سرور MCP (با ۲۳ ابزار کامل: ۱۲ ابزار ویدئو + ۷ ابزار صوتی + ۴ ابزار پلن‌ساز و پاک‌سازی): `python mcp_server.py`
 - پیکربندی مسیرها از طریق متغیرهای محیطی (`VAC_PLAN_DIR` و…) یا فایل محلی `config.local.json` انجام می‌شود تا هیچ مسیر یا دیتای شخصی وارد مخزن نشود.
 
 ## Documentation
