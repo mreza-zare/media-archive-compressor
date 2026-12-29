@@ -35,14 +35,16 @@ Every processed video passes all **6 gates** sequentially:
 2. **Isolated encode** to `<staging_dir>/v<idx>.tmp.mp4` (`-movflags +faststart`, `-tag:v hvc1`).
 3. **Size sanity check** (`new_size < orig_size`; otherwise held as `HOLD` and original kept).
 4. **Metadata & duration check** (exact width/height preserved, audio stream preserved, duration diff `<= 2.5 s`).
-5. **Full decode verification** (`ffmpeg -v error -f null -` must exit `0` with no errors).
-6. **SHA-256 verified atomic replacement** onto the target drive (or moves the original into `_backup_originals/` when backup mode is enabled).
+5. **Full decode verification** (`ffmpeg -v error -f null -` must exit `0`; re-encoded files require empty stderr, while `COPY_VIDEO` compares any non-empty stderr against the original source so benign pre-existing warnings do not trigger false `HOLD`s).
+6. **SHA-256 verified atomic replacement** onto the target drive (with retry/backoff for transient Windows file locks, or moves the original into `_backup_originals/` when backup mode is enabled).
 
 Additional safeguards:
 - **Instant Pause/Resume** suspends/resumes the OS process via `psutil` (`0%` CPU while paused, zero lost frames).
 - **Single-instance lock (`run.lock`)** prevents the GUI and MCP server from encoding concurrently.
-- **Persistent state (`state.json`)** auto-resets any interrupted `ENCODING` / `VERIFYING` / `REPLACING` entry back to `PENDING` on restart.
-- **Windows sleep prevention** (`SetThreadExecutionState`) while a queue is actively running (optional toggle).
+- **Persistent state (`state.json`)** auto-resets any interrupted `ENCODING` / `VERIFYING` / `REPLACING` entry back to `PENDING` on restart; writes and final swaps retry transient Windows `PermissionError` / `WinError 5/32/33` locks with exponential backoff.
+- **Fault isolation** wraps `probe_media` (`60 s` timeout) and every queue item in `try/except` so a single problematic file logs an error and the remaining queue continues.
+- **Thread-safe live overrides** deep-copy `state` on queue start and guard updates via `_state_lock` (`apply_override` / `reset_pending`), preventing GUI/MCP edits from colliding with the worker.
+- **Windows sleep prevention** (`SetThreadExecutionState` with `uint32` flags `ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_AWAYMODE_REQUIRED`, fallback, and per-item refresh) while a queue is actively running or paused (optional toggle; cannot override a physical lid-close policy set to Sleep in Windows Power Options).
 
 ---
 
@@ -131,7 +133,7 @@ python main_gui.py
 Controls available across three tabs:
 - **Video tab:** Start / Resume, Instant Pause (Suspend), Stop After Current File, Cancel Current File; queue scope (`PHASE2`, `ALL_PENDING`, `GROUP`, `SELECTED`); ordering (`FAST_FIRST`, `SAVINGS_FIRST`, `INDEX`); backup retention (`_backup_originals/`); low CPU priority & prevent sleep; per-row preset dropdown, filters, context menu, live log panel, CSV export, and safe temp cleanup button.
 - **Audio tab:** Folder picker with Windows `.lnk` shortcut toggle, `ffprobe` scan with auto-skip `<= 72 kbps`, parallel `MP3 64k mono 44.1 kHz` batching (`1–8` workers), instant pause/resume, graceful stop, backup toggle, and CSV export.
-- **Video Planner tab:** Root folder picker with Windows `.lnk` shortcut toggle, parallel workers (`1–4`), stop button, real `3×5s` `libx265 CRF 28` probing, 6-frame contact sheet (`thumbs/vXXX.jpg`), 15s preview reel (`clips/vXXX_reel.mp4`), pure-Python pixel-metric draft (`PENDING_REVIEW`, no folder hardcoding), automatic `< 20%` savings `COPY_VIDEO` downgrade, `video_plan.{json,csv,html}` export, auto-reload into the Video tab, and dry-run-confirmed temp cleanup (`_backup_originals/` and original media are never touched).
+- **Video Planner tab:** Root folder picker with Windows `.lnk` shortcut toggle, parallel workers (`1–4`), stop button, real `3×5s` `libx265 CRF 28` probing, 6-frame contact sheet (`thumbs/vXXX.jpg`), 15s preview reel (`clips/vXXX_reel.mp4`), pure-Python pixel-metric draft (`PENDING_REVIEW`, no folder hardcoding), automatic `< 20%` savings `COPY_VIDEO` downgrade, `video_plan.{json,csv,html}` export, auto-reload into the Video tab, shortcut to the AI-agent planner guide, and dry-run-confirmed temp cleanup (`_backup_originals/` and original media are never touched).
 
 ### MCP Server
 
@@ -219,7 +221,8 @@ Tests run inside an isolated temporary directory and never modify real media fil
 - اجرای رابط گرافیکی: `python main_gui.py` یا `Start Video Compressor.bat` (۳ تب: فشرده‌سازی ویدئوها، فشرده‌سازی صوتی `MP3 64k Mono` با رد خودکار `≤ 72 kbps`، و اسکن و پلن‌ساز ویدئو با پشتیبانی از شورتکات‌های `.lnk`، تست واقعی `3×5s`، تصویر ۶ فریمی، کلیپ ۱۵ ثانیه‌ای، تولید `video_plan.{json,csv,html}` و پاک‌سازی ایمن فایل‌های موقت)
 - **ویدئوهای چند‌ترک صوتی (`> 1` ترک):** در GUI پنجره انتخاب ترک با دکمه پخش نمونه ۲۰ ثانیه‌ای و امکان حذف ترک (با حفظ حداقل ۱ ترک) باز می‌شود؛ تنظیم پیش‌فرض **پردازش ترک ۱ و حذف سایر ترک‌ها** است و اگر تا **۳۰ ثانیه** تصمیمی ثبت نشود (یا در اجرای بدون GUI از طریق MCP)، همین پیش‌فرض به‌صورت خودکار اعمال و صف ادامه می‌یابد.
 - اجرای سرور MCP (با ۲۳ ابزار کامل: ۱۲ ابزار ویدئو + ۷ ابزار صوتی + ۴ ابزار پلن‌ساز و پاک‌سازی): `python mcp_server.py`
-- پیکربندی مسیرها از طریق متغیرهای محیطی (`VAC_PLAN_DIR` و…) یا فایل محلی `config.local.json` انجام می‌شود تا هیچ مسیر یا دیتای شخصی وارد مخزن نشود.
+- پیکربندی مسیرها از طریق متغیرهای محیطی (`VAC_PLAN_DIR` و…) یا فایل محلی `config.local.json` انجام می‌شود تا هیچ مسیر یا دیتای شخصی وارد مخزن نشود (پوشه `data/` و فایل‌های وضعیت/گزارش صوتی و ویدئویی نیز در `.gitignore` قرار دارند).
+- اجرای پایدار بدون نیاز به حضور کاربر: تلاش مجدد خودکار (retry) در برابر قفل‌های لحظه‌ای ویندوز، جلوگیری از متوقف‌شدن کل صف روی خطای یک فایل، جلوگیری مقاوم‌سازی‌شده از Sleep (`ES_AWAYMODE_REQUIRED`) در طول کل صف و ایزوله‌سازی امن `state` بین ترد رابط کاربری و ترد پردازش.
 
 ## Documentation
 

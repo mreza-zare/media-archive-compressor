@@ -43,8 +43,9 @@ Bulk re-encoding educational archives with naive presets commonly causes three f
 5. Offers context-menu actions per row: open preview clip, open thumbnail, open containing folder, reset to `PENDING` (`retry`), or mark `SKIP`.
 6. Runs queues scoped to `PHASE2` (`COPY_VIDEO` only), `ALL_PENDING`, filtered `GROUP`, or `SELECTED` table rows, ordered `FAST_FIRST`, `SAVINGS_FIRST`, or `INDEX`.
 7. Supports four queue controls: **Start / Resume**, **Instant Pause** (OS-level suspend/resume with `0%` CPU and no lost progress), **Stop After Current File**, and **Cancel Current File** (with confirmation; removes temp files and preserves the original).
-8. Optional runtime toggles: low CPU priority (`BELOW_NORMAL_PRIORITY_CLASS` on Windows), Windows sleep prevention while running, and original handling (delete after SHA-256 verification vs move to `_backup_originals/`).
+8. Optional runtime toggles: low CPU priority (`BELOW_NORMAL_PRIORITY_CLASS` on Windows), Windows sleep prevention while running/paused (refreshed per item; hardware lid-close actions remain governed by OS Power Options), and original handling (delete after SHA-256 verification vs move to `_backup_originals/`).
 9. Exports `progress_report.csv` automatically on status changes and on demand.
+10. Uses RTL-safe tab sizing (`WideTabBar`) so Persian tab titles render without clipping on Windows, and opens a modal `MultiAudioDialog` whenever a video contains more than one audio track (with 30-second auto-default to Track 1).
 
 ### Standalone Audio workflow
 1. Pick a root folder and scan recursively (excludes `_backup_originals`, `_test_comparison`, and `_profile_samples`, and skips any container containing a video stream).
@@ -92,11 +93,11 @@ MCP clients connect to `mcp_server.py` over `stdio` and can:
   - Target drive free space must be at least `new_mb + 200 MB`.
   - Output must be strictly smaller than input (`new_bytes < orig_bytes`).
   - Duration difference between output and source must be `<= 2.5 s`.
-  - Full decode (`ffmpeg -v error -f null -`) must exit `0` with empty stderr.
-  - Target copy must match staging **SHA-256** digest before original replacement/removal.
-- **Immutability of active/completed entries:** preset overrides and retries are rejected for videos in `DONE`, `ENCODING`, `VERIFYING`, or `REPLACING`.
+  - Full decode (`ffmpeg -v error -f null -`) must exit `0`; re-encoded outputs must emit empty stderr, whereas `COPY_VIDEO` compares any non-empty stderr against the original source and passes only if every warning already existed in the source.
+  - Target copy must match staging **SHA-256** digest before original replacement/removal (with exponential-backoff retry for transient Windows file locks).
+- **Immutability of active/completed entries:** preset overrides and retries are rejected for videos in `DONE`, `ENCODING`, `VERIFYING`, or `REPLACING`; overrides/retries made on pending items while a queue runs are applied safely through the worker snapshot.
 - **Single-instance execution:** only one GUI or MCP queue can encode against a given `plan_dir` at a time (`run.lock`).
-- **No accidental overwrites on failure:** any check failure marks the item `HOLD` or `FAILED`, removes temporary files, keeps the original untouched, and continues (except low staging disk space, which stops the queue).
+- **No accidental overwrites on failure:** any check failure or unexpected per-item exception (including `ffprobe` timeouts) marks that item `HOLD` or `FAILED`, removes temporary files, keeps the original untouched, and continues the queue (except low staging disk space, which stops the queue).
 
 ## Limitations and current gaps
 
@@ -104,7 +105,7 @@ MCP clients connect to `mcp_server.py` over `stdio` and can:
 - GUI labels, tooltips, and engine log messages are currently Persian-only (RTL); MCP tool descriptions and return keys are English.
 - Remaining-time estimates in KPI cards and `get_status`/`get_summary` come from static `est_encode_min` values stored in `video_plan.json`, not dynamically extrapolated from live runs.
 - `get_logs()` returns only the in-memory ring buffer (up to 300 lines) of the current MCP server process, not historical GUI logs.
-- Test coverage (`tests/test_mcp_and_engine.py`) covers 7 isolated unit/integration tests: video command building, queue selection/ordering, audio command generation, real `ffmpeg` audio scan/skip/batch compression, real `ffmpeg` Phase 1 planner pipeline (including odd-width preview reel and `COPY_VIDEO` downgrade), Windows `.lnk` shortcut discovery & exclusions, `cleanup_temp_files` safety invariants, and MCP tool flows; GUI widget interactions are not automatically tested.
+- Test coverage (`tests/test_mcp_and_engine.py`) covers 9 isolated unit/integration tests: video command building, queue selection/ordering, audio command generation, real `ffmpeg` audio scan/skip/batch compression, real `ffmpeg` Phase 1 planner pipeline (including odd-width preview reel and `COPY_VIDEO` downgrade), Windows `.lnk` shortcut discovery & exclusions, `cleanup_temp_files` safety invariants, unattended reliability fixes (retry on `PermissionError`, `TimeoutExpired`, per-item exception isolation, state isolation, Gate 5 `COPY_VIDEO` warning diff), real `ffmpeg` multi-audio preview/keep-both/30s-default execution, and MCP tool flows. `WideTabBar` and `MultiAudioDialog` layouts were visually screenshot-verified on Windows; full GUI click-through tests are not automated.
 
 ## Future work
 
