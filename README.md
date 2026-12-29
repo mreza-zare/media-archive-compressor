@@ -1,4 +1,4 @@
-# Video Archive Compressor
+# Media Archive Compressor
 
 A safe, resumable desktop GUI and MCP server for compressing large lecture/workshop video archives while keeping **small or faint text (whiteboards and screen-shares) readable** and **speaker audio clear**.
 
@@ -145,9 +145,9 @@ Example MCP client configuration:
 ```json
 {
   "mcpServers": {
-    "video-archive-compressor": {
+    "media-archive-compressor": {
       "command": "python",
-      "args": ["/path/to/video-archive-compressor/mcp_server.py"],
+      "args": ["/path/to/media-archive-compressor/mcp_server.py"],
       "env": {
         "VAC_PLAN_DIR": "/path/to/plan-dir",
         "VAC_STAGING_DIR": "/path/to/staging-dir",

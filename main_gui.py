@@ -1,4 +1,4 @@
-"""RTL Persian PyQt5 desktop GUI for Video Archive Compressor."""
+"""RTL Persian PyQt5 desktop GUI for Media Archive Compressor."""
 
 import os
 import subprocess
@@ -167,7 +167,7 @@ class Bridge(QObject):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Video Archive Compressor — فشرده‌ساز ایمن ویدئو")
+        self.setWindowTitle("Media Archive Compressor — فشرده‌ساز ایمن ویدئو")
         self.setLayoutDirection(Qt.RightToLeft)
         self.resize(1340, 860)
         self.setMinimumSize(1120, 700)

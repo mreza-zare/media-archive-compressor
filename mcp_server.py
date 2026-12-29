@@ -1,4 +1,4 @@
-"""Simple, transparent, full-control MCP server (stdio) for Video Archive Compressor."""
+"""Simple, transparent, full-control MCP server (stdio) for Media Archive Compressor."""
 
 import collections
 import threading
@@ -25,7 +25,7 @@ from engine import (
 )
 
 mcp = FastMCP(
-    "video-archive-compressor",
+    "media-archive-compressor",
     instructions=(
         "Manage and safely run a reviewed video compression plan (video_plan.json). "
         "Use get_status/list_videos/get_video/get_summary to inspect, "
