@@ -221,6 +221,7 @@ Tests run inside an isolated temporary directory and never modify real media fil
 - [Documentation Index](docs/index.md) — map of all project documentation
 - [Product](docs/product.md) — purpose, scope, capabilities, rules, and limitations
 - [Architecture](docs/architecture.md) — component boundaries, 6-gate pipeline, state persistence, and failure recovery
+- [Planner AI-Agent Guide](docs/planner-agent-guide.md) — Phase 1 workflow, decision rubric, review JSON schema, and subagent prompt template for AI agents
 
 ## License
 

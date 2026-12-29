@@ -58,6 +58,7 @@ Bulk re-encoding educational archives with naive presets commonly causes three f
 2. For each unique video, `planner.py` probes metadata, builds a 3×2 contact sheet (`1440×540` JPEG at `10%–85%`), computes pure-Python `160×90` pixel metrics (`flat_ratio`, `edge_ratio`, `white_ratio` at `20%, 50%, 80%`), runs real `3×5s` `libx265 CRF 28` sample encodes (`aq-mode=2:no-sao=1`, `fps=min(10, src_fps)`), and creates a 15s preview reel (`3×5s` concat with audio when present).
 3. Draft presets are marked `PENDING_REVIEW` using only per-video technical safety and pixel thresholds (no folder-name hardcoding). Low-bitrate sources (`<= 320 kbps`), small HEVC (`<= 650 kbps`), or videos where estimated encoded bitrate is `>= 80%` of source auto-downgrade to `COPY_VIDEO` (or `SKIP` when audio savings are also negligible).
 4. Writes `video_plan.json`, `video_plan.csv`, and interactive RTL Persian `video_plan.html` atomically when not cancelled, and reloads Tab 1 automatically in the GUI.
+5. **AI-agent review step:** the generated `PENDING_REVIEW` draft is designed to be reviewed video-by-video by an AI agent (following [planner-agent-guide.md](planner-agent-guide.md)) using each video's contact sheet and 15s audio+video reel, batch review JSON schema, decision rubric, and hard technical overrides.
 
 ### Safe temp cleanup workflow
 - `cleanup_temp_files(scan_roots=None, dry_run=True)` previews reclaimable files/dirs before deletion.

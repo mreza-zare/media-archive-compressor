@@ -7,6 +7,7 @@ Audience: users, contributors, and coding agents. Use this index to choose the s
 | [README](../README.md) | Overview, profiles, 6-gate safety summary, prerequisites, configuration, GUI/MCP usage, MCP client snippet, test command, and Persian summary | Users and operators running or configuring the app | Current |
 | [product.md](product.md) | Purpose, users, problem, scope, implemented capabilities, workflows, visible rules, boundaries, and limitations | Users and contributors evaluating or changing behavior | Current |
 | [architecture.md](architecture.md) | Module layout, responsibilities, runtime configuration, data flow, persistence (`state.json`, `run.lock`, `progress_report.csv`), 6-gate pipeline, concurrency, and failure behavior | Contributors and coding agents before changing code | Current |
+| [planner-agent-guide.md](planner-agent-guide.md) | AI-agent Phase 1 planning playbook: script vs. agent roles, 5-step workflow, rubric & hard overrides, batch review JSON schema, subagent prompt template, and validation checklist | AI agents and operators reviewing videos before Phase 2/3 compression | Current |
 | [MIT License](../LICENSE) | Reuse and distribution terms | Anyone copying or distributing this repository | Current |
 
 Notes:

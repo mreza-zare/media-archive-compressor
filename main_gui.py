@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 from typing import Dict, List
 
-from PyQt5.QtCore import Qt, QTimer, pyqtSignal, QObject
+from PyQt5.QtCore import Qt, QSize, QTimer, pyqtSignal, QObject
 from PyQt5.QtGui import QColor
 from PyQt5.QtWidgets import (
     QApplication,
@@ -26,6 +26,7 @@ from PyQt5.QtWidgets import (
     QProgressBar,
     QPushButton,
     QSpinBox,
+    QTabBar,
     QTabWidget,
     QTableWidget,
     QTableWidgetItem,
@@ -159,15 +160,26 @@ QLineEdit, QSpinBox {
     background-color: #0f172a; color: #f8fafc;
     border: 1px solid #475569; border-radius: 6px; padding: 5px 8px;
 }
-QTabWidget::pane { border: 0; }
+QTabWidget::pane { border: 0; top: 2px; }
+QTabWidget::tab-bar { alignment: right; }
 QTabBar::tab {
     background-color: #1e293b; color: #cbd5e1;
     border: 1px solid #334155; border-bottom: 0;
     border-top-left-radius: 8px; border-top-right-radius: 8px;
-    padding: 8px 18px; margin-left: 4px; font-weight: 700;
+    padding: 8px 20px; margin-left: 6px;
 }
 QTabBar::tab:selected { background-color: #2563eb; color: #ffffff; border-color: #2563eb; }
 """
+
+
+class WideTabBar(QTabBar):
+    """Guarantees generous width/height so RTL Persian tab labels never clip on Windows."""
+
+    def tabSizeHint(self, index: int) -> QSize:
+        s = super().tabSizeHint(index)
+        fm = self.fontMetrics()
+        text_w = fm.horizontalAdvance(self.tabText(index))
+        return QSize(max(s.width(), text_w + 56), max(s.height(), fm.height() + 20))
 
 
 def fmt_time(sec: float) -> str:
@@ -297,6 +309,15 @@ class MainWindow(QMainWindow):
 
     def _build_ui(self):
         tabs = QTabWidget()
+        tab_bar = WideTabBar()
+        tab_bar.setExpanding(False)
+        tab_bar.setDrawBase(False)
+        tab_bar.setElideMode(Qt.ElideNone)
+        tab_font = tab_bar.font()
+        tab_font.setBold(True)
+        tab_bar.setFont(tab_font)
+        tabs.setTabBar(tab_bar)
+        tabs.setUsesScrollButtons(False)
         self.setCentralWidget(tabs)
         video_tab = QWidget()
         tabs.addTab(video_tab, "فشرده‌سازی ویدئوها")
@@ -831,8 +852,8 @@ class MainWindow(QMainWindow):
         lay.addWidget(self.plan_bar)
 
         self.lbl_plan_status = QLabel(
-            "هر ویدئو به‌صورت مستقل با نمونه واقعی 3×5s (libx265 CRF 28)، تصویر ۶ فریمی، کلیپ ۱۵ ثانیه‌ای و متریک پیکسل تحلیل می‌شود "
-            "و خروجی video_plan.json / csv / html را می‌سازد (برچسب اولیه PENDING_REVIEW است و هیچ نام پوشه‌ای هاردکد نشده)."
+            "این بخش فقط آماده‌ساز داده برای فاز ۱ است (نمونه واقعی 3×5s، تصویر ۶ فریمی، کلیپ ۱۵ ثانیه‌ای و پیش‌نویس PENDING_REVIEW بدون هاردکد کردن نام پوشه). "
+            "قضاوت نهایی هر ویدئو بر اساس ساختار و الگوی راهنمای ایجنت هوش مصنوعی (docs/planner-agent-guide.md) انجام می‌شود."
         )
         self.lbl_plan_status.setWordWrap(True)
         self.lbl_plan_status.setStyleSheet("color:#94a3b8;")
@@ -845,11 +866,16 @@ class MainWindow(QMainWindow):
         putil = QHBoxLayout()
         btn_plan_cleanup = QPushButton("پاک‌سازی فایل‌های موقت")
         btn_plan_cleanup.clicked.connect(self._on_cleanup_temp)
+        btn_plan_guide = QPushButton("باز کردن راهنمای ایجنت هوش مصنوعی")
+        btn_plan_guide.clicked.connect(
+            lambda: self._open_file_in_os(APP_DIR / "docs" / "planner-agent-guide.md")
+        )
         btn_plan_html = QPushButton("باز کردن video_plan.html")
         btn_plan_html.clicked.connect(lambda: self._open_file_in_os(config.PLAN_DIR / "video_plan.html"))
         btn_plan_csv = QPushButton("باز کردن video_plan.csv")
         btn_plan_csv.clicked.connect(lambda: self._open_file_in_os(config.PLAN_DIR / "video_plan.csv"))
         putil.addWidget(btn_plan_cleanup)
+        putil.addWidget(btn_plan_guide)
         putil.addStretch(1)
         putil.addWidget(btn_plan_html)
         putil.addWidget(btn_plan_csv)

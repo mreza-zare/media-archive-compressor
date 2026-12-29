@@ -39,6 +39,9 @@ mcp = FastMCP(
     "media-archive-compressor",
     instructions=(
         "Manage and safely run a reviewed video compression plan (video_plan.json). "
+        "For Phase 1 planning, call plan_videos to prepare raw artifacts (PENDING_REVIEW drafts, "
+        "contact sheets, 15s reels, 3x5s x265 probes), then follow docs/planner-agent-guide.md "
+        "to inspect every video individually before Phase 2/3 compression. "
         "Use get_status/list_videos/get_video/get_summary to inspect, "
         "set_video_preset/retry_video to adjust, and start_queue/toggle_pause/"
         "stop_after_current/cancel_current to control safe 6-gate processing. "
@@ -584,7 +587,7 @@ def _on_plan_progress(done: int, total: int, name: str) -> None:
 
 @mcp.tool()
 def plan_videos(root_dir: str, follow_shortcuts: bool = True, workers: int = 2) -> dict:
-    """Start Phase 1 video discovery (.lnk aware), 3x5s x265 probing, contact sheets, 15s reels, and plan generation."""
+    """Prepare Phase 1 evidence (PENDING_REVIEW draft, 3x5s x265 probes, sheets, 15s reels); review per docs/planner-agent-guide.md."""
     global _plan_running, _plan_done, _plan_total, _plan_current, _plan_last_summary, _plan_last_error, _plan_stop_event
     root = Path(root_dir)
     if not root.exists() or not root.is_dir():
